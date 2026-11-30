@@ -209,6 +209,20 @@ class CommandSubscriberTest
 
     // ---- what cannot be a command is refused, and the audit log stays one entry per line ----
 
+    /**
+     * What the subscriber writes to the audit log while a message is delivered.
+     * The worker that sends queued commands writes its own verdict later, from
+     * its thread — {@code DROP-NOT-RUNNING} here, there is no session: for a
+     * command of this test or of an earlier one, during this capture or after
+     * it. Those entries are not what these tests count.
+     */
+    private static List< String > auditOfTheSubscriber( Runnable delivery )
+    {
+        return LogCapture.linesOf( "commands", delivery ).stream()
+                         .filter( line -> !line.contains( "|DROP-NOT-RUNNING|" ) )
+                         .toList();
+    }
+
     @Test
     @DisplayName( "command without uuid ⇒ DROP-MALFORMED in the audit log (not QUEUED), no event" )
     @Timeout( value = 5, unit = TimeUnit.SECONDS )
@@ -216,7 +230,7 @@ class CommandSubscriberTest
     {
         var topic = config.transport().topics().subscribe().command().topic();
 
-        List< String > audit = LogCapture.linesOf( "commands", () ->
+        List< String > audit = auditOfTheSubscriber( () ->
                 fake.deliverInbound( topic, topic, "{\"command\":\"on\"}".getBytes( StandardCharsets.UTF_8 ) ) );
 
         assertThat( recorder.cmds ).isEmpty();
@@ -232,7 +246,7 @@ class CommandSubscriberTest
         var topic = config.transport().topics().subscribe().command().topic();
 
         // "abc\ndef" in JSON: a real line break inside the uuid once parsed.
-        List< String > audit = LogCapture.linesOf( "commands", () -> fake.deliverInbound(
+        List< String > audit = auditOfTheSubscriber( () -> fake.deliverInbound(
                 topic, topic, "{\"uuid\":\"abc\\ndef\",\"command\":\"on\"}".getBytes( StandardCharsets.UTF_8 ) ) );
 
         assertThat( recorder.cmds ).isEmpty();
@@ -248,11 +262,19 @@ class CommandSubscriberTest
         var    topic  = config.transport().topics().subscribe().command().topic();
         String forged = "{\"uuid\":\"abc\",\"command\":\"on\"}\n2026-11-29 12:00:00.000|" + topic + "|SENT|door/unlock";
 
-        List< String > audit = LogCapture.linesOf( "commands", () ->
+        // The message holds a valid command: the subscriber writes QUEUED, and the worker that
+        // sends queued commands writes its own verdict a moment later, from its thread (no session
+        // here: DROP-NOT-RUNNING). On a slow machine that second entry arrives during the capture,
+        // elsewhere after it — so it is waited for, and what is asserted holds with it in the list.
+        List< String > audit = LogCapture.awaitLinesOf( "commands", 2, () ->
                 fake.deliverInbound( topic, topic, forged.getBytes( StandardCharsets.UTF_8 ) ) );
 
-        assertThat( audit ).hasSize( 1 );
-        assertThat( audit.get( 0 ) ).doesNotContain( "\n" ).contains( "\\n2026-11-29 12:00:00.000" );
+        List< String > queued = audit.stream().filter( line -> line.contains( "|QUEUED|" ) ).toList();
+        assertThat( queued ).as( "one entry for the message received" ).hasSize( 1 );
+        assertThat( queued.get( 0 ) ).doesNotContain( "\n" ).contains( "\\n2026-11-29 12:00:00.000" );
+        assertThat( audit ).as( "no entry holds a line break, and the forged text is no entry of its own" )
+                           .allSatisfy( line -> assertThat( line ).doesNotContain( "\n" ) )
+                           .noneMatch( line -> line.startsWith( "2026-11-29 12:00:00.000|" ) );
     }
 
     @Test
@@ -262,7 +284,7 @@ class CommandSubscriberTest
     {
         var topic = config.transport().topics().subscribe().command().topic();
 
-        List< String > audit = LogCapture.linesOf( "commands", () ->
+        List< String > audit = auditOfTheSubscriber( () ->
                 fake.deliverInbound( topic, topic, "null".getBytes( StandardCharsets.UTF_8 ) ) );
 
         assertThat( recorder.cmds ).isEmpty();
@@ -277,7 +299,7 @@ class CommandSubscriberTest
     {
         var topic = config.transport().topics().subscribe().command().topic();
 
-        List< String > audit = LogCapture.linesOf( "commands", () -> fake.deliverInbound(
+        List< String > audit = auditOfTheSubscriber( () -> fake.deliverInbound(
                 topic, topic, "{\"uuid\":\"VTI-Message\",\"command\":\"line 1\\nline 2\"}".getBytes( StandardCharsets.UTF_8 ) ) );
 
         assertThat( recorder.cmds ).hasSize( 1 );
@@ -292,7 +314,7 @@ class CommandSubscriberTest
     {
         var topic = config.transport().topics().subscribe().api().topic();
 
-        List< String > audit = LogCapture.linesOf( "commands", () -> fake.deliverInbound( topic, topic,
+        List< String > audit = auditOfTheSubscriber( () -> fake.deliverInbound( topic, topic,
                 "{\"virtual_input_text\":\"VTI\",\"function_block\":\"Lico\",\"input\":\"Lc1\"}"
                         .getBytes( StandardCharsets.UTF_8 ) ) );
 
