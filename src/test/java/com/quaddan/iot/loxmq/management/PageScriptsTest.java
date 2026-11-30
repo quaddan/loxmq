@@ -256,6 +256,113 @@ class PageScriptsTest
         assertThat( copies ).as( "files with their own escapeHtml / highlightHtml" ).isEmpty();
     }
 
+    // ---------------------------------------------------------------- fonts
+
+    private static final Path    THEME          = STATIC.resolve( Path.of( "css", "theme.css" ) );
+    /** A font family given to something: in a style sheet, in a style attribute. */
+    private static final Pattern FONT_FAMILY    = Pattern.compile( "font-family\\s*:\\s*([^;}\"]*)" );
+    /** The `font` shorthand, and a font set from a script: both name a family without saying so. */
+    private static final Pattern FONT_OTHERWISE = Pattern.compile( "(?<![-\\w])font\\s*:|\\bfontFamily\\b|\\.font\\s*=" );
+    /** Where one of the two families gets its list of fonts. */
+    private static final Pattern FONT_LIST      = Pattern.compile( "--(?:font-ui|mono)\\s*:" );
+    private static final List< String > FONTS_A_PAGE_MAY_NAME = List.of( "var(--font-ui)", "var(--mono)", "inherit" );
+
+    @Test
+    @DisplayName( "the two font families get their list of fonts once, in theme.css — and every page loads it" )
+    void fontFamiliesAreDefinedOnce() throws IOException
+    {
+        String theme = Files.readString( THEME, StandardCharsets.UTF_8 );
+        assertThat( theme ).containsOnlyOnce( "--font-ui:" ).containsOnlyOnce( "--mono:" );
+
+        List< String > elsewhere = new ArrayList<>();
+        List< Path >   others    = new ArrayList<>( files( TEMPLATES, ".html" ) );
+        files( STATIC, ".css" ).stream().filter( f -> !f.equals( THEME ) ).forEach( others::add );
+        files( SCRIPTS, ".js" ).forEach( others::add );
+        for ( Path file : others )
+        {
+            if ( FONT_LIST.matcher( Files.readString( file, StandardCharsets.UTF_8 ) ).find() )
+            {
+                elsewhere.add( RESOURCES.relativize( file ).toString() );
+            }
+        }
+        assertThat( elsewhere ).as( "files that give --font-ui or --mono a list of their own" ).isEmpty();
+
+        for ( Path page : files( TEMPLATES, ".html" ) )
+        {
+            assertThat( Files.readString( page, StandardCharsets.UTF_8 ) )
+                    .as( "%s loads the style sheet that defines the fonts", TEMPLATES.relativize( page ) )
+                    .contains( "href=\"/css/theme.css?" );
+        }
+    }
+
+    @Test
+    @DisplayName( "a page, a style sheet or a script names a font family by its variable — never a list of fonts of its own" )
+    void noFontListOfItsOwn() throws IOException
+    {
+        List< String > found = new ArrayList<>();
+        List< Path >   all   = new ArrayList<>( files( TEMPLATES, ".html" ) );
+        all.addAll( files( STATIC, ".css" ) );
+        all.addAll( files( SCRIPTS, ".js" ) );
+        for ( Path file : all )
+        {
+            // Comments speak of fonts in plain words ("the fixed-width font: …"): they are not read.
+            String text = Files.readString( file, StandardCharsets.UTF_8 )
+                               .replaceAll( "(?s)/\\*.*?\\*/", "" )
+                               .replaceAll( "(?s)<!--.*?-->", "" );
+            found.addAll( fontsOutsideTheFamilies( text, RESOURCES.relativize( file ).toString() ) );
+        }
+        assertThat( found ).as( "fonts named outside the two families" ).isEmpty();
+    }
+
+    @Test
+    @DisplayName( "the check sees a list of fonts, a single font, the font shorthand and a font set from a script — and lets the variables through" )
+    void fontCheckSeesWhatItShould()
+    {
+        assertThat( fontsOutsideTheFamilies( "body { font-family: var(--font-ui); } td { font-family:var(--mono) } select { font-family: inherit; }", "p" ) )
+                .isEmpty();
+        assertThat( fontsOutsideTheFamilies( "body { font-family: \"Segoe UI\", Roboto, sans-serif; }", "p" ) ).hasSize( 1 );
+        assertThat( fontsOutsideTheFamilies( "<code style=\"font-family: monospace\">x</code>", "p" ) ).hasSize( 1 );
+        assertThat( fontsOutsideTheFamilies( "button { font: 12px Arial; }", "p" ) ).hasSize( 1 );
+        assertThat( fontsOutsideTheFamilies( "el.style.fontFamily = 'Arial'; ctx.font = '10px monospace';", "p" ) ).hasSize( 2 );
+        assertThat( fontsOutsideTheFamilies( "th { font-size: 0.7rem; font-weight: 600; }", "p" ) ).as( "size and weight are not a family" ).isEmpty();
+    }
+
+    @Test
+    @DisplayName( "buttons, fields and lists take the interface font by default — a rule that weighs nothing, so that a page may still ask for --mono" )
+    void formControlsTakeTheInterfaceFont() throws IOException
+    {
+        String theme = Files.readString( THEME, StandardCharsets.UTF_8 ).replaceAll( "\\s+", " " );
+        assertThat( theme ).contains( ":where( button, input, select, textarea ) { font-family: var(--font-ui); }" );
+    }
+
+    @Test
+    @DisplayName( "what a page shows as code takes the fixed-width family of the program — not the browser's own, which is another font" )
+    void codeTakesTheFixedWidthFamily() throws IOException
+    {
+        String theme = Files.readString( THEME, StandardCharsets.UTF_8 ).replaceAll( "\\s+", " " );
+        assertThat( theme ).contains( ":where( code, pre, kbd, samp ) { font-family: var(--mono); }" );
+    }
+
+    private static List< String > fontsOutsideTheFamilies( String text, String where )
+    {
+        List< String > found = new ArrayList<>();
+        var family = FONT_FAMILY.matcher( text );
+        while ( family.find() )
+        {
+            String value = family.group( 1 ).trim();
+            if ( !FONTS_A_PAGE_MAY_NAME.contains( value ) )
+            {
+                found.add( where + ": font-family: " + value );
+            }
+        }
+        var otherwise = FONT_OTHERWISE.matcher( text );
+        while ( otherwise.find() )
+        {
+            found.add( where + ": " + otherwise.group().trim() );
+        }
+        return found;
+    }
+
     // ---------------------------------------------------------------- template expressions in comments
 
     private static final Pattern HTML_COMMENT = Pattern.compile( "<!--(.*?)-->", Pattern.DOTALL );

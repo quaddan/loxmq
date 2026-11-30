@@ -22,14 +22,13 @@
             --accent-down: #f85149;
             --accent-up: #3fb950;
             --border: #30363d;
-            --mono: "JetBrains Mono", "Fira Code", ui-monospace, Menlo, Consolas, monospace;
             /* Native UI in light variant. */
             color-scheme: dark;
         }
         * { box-sizing: border-box; }
         body {
             margin: 0;
-            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            font-family: var(--font-ui);
             background: var(--bg);
             color: var(--fg);
             line-height: 1.5;
@@ -140,12 +139,10 @@
             border: 1px solid var(--border);
             border-radius: 4px;
             padding: 0.4rem 0.6rem;
-            font-family: var(--mono);
             font-size: 0.85rem;
             min-width: 12rem;
         }
         .counter {
-            font-family: var(--mono);
             font-size: 0.85rem;
             color: var(--fg-dim);
             min-width: 12rem;
@@ -164,7 +161,6 @@
         table.states {
             width: 100%;
             border-collapse: collapse;
-            font-family: var(--mono);
             font-size: 0.85rem;
             /* Fixed layout: column widths come from the <colgroup> below,
                NOT from cell content. A long Text event (e.g. the Journal
@@ -225,10 +221,16 @@
             /* No border nor bg — the canvas is rendered in accent colour
                on the panel background. Keeps the table breathable. */
         }
+        /* One font for the whole table. The time of an event and its value are
+           figures read in a column: every digit takes the same width, so that
+           they line up as they did in a fixed-width font. */
+        table.states td:first-child, table.states td.num {
+            font-variant-numeric: tabular-nums;
+        }
         table.states td.spark-meta {
             font-size: 0.65rem;
             color: var(--fg-dim);
-            font-family: var(--mono);
+            font-variant-numeric: tabular-nums;
             text-align: right;
         }
         footer {
@@ -315,7 +317,7 @@
                              execution. JS can uncheck it if the URL carries
                              `hide-unknown=0`. -->
                         <input type="checkbox" id="filter-hide-unknown" checked>
-                        <span><span data-i18n="states.filter.hideUnknown">Hide</span> <code style="font-family:var(--mono);">UNKNOWN</code></span>
+                        <span><span data-i18n="states.filter.hideUnknown">Hide</span> <code style="font-family: inherit;">UNKNOWN</code></span>
                     </label>
                     <!-- Live / pause toggle. Checked = live: incoming state
                          events render as they arrive. Unchecked = paused: the

@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning 2.0](https://semver.org/spec/v2
 
 ## [Unreleased]
 
-## [1.3.0] - 2026-11-29
+## [1.3.0] - 2026-11-30
 
 > **Upgrading an existing service installation: install the new service file too.**
 > Replacing the program is not enough. The service file of the earlier
@@ -100,6 +100,12 @@ and this project adheres to [Semantic Versioning 2.0](https://semver.org/spec/v2
 
 ### Changed
 
+- **Fonts of the web pages.** Two families, the same on every page. The
+  interface font is used for everything that is read as text — tables
+  included, with their figures, dates and times. A fixed-width font is kept
+  for blocks of data only: the values of the dashboard, identifiers, log
+  lines and raw answers. Buttons, fields and lists no longer take the
+  browser's own font.
 - **A Miniserver that is switched off is noticed in about 10 seconds** (it
   took three to four minutes). A power cut, a pulled cable or a frozen
   Miniserver close nothing: the connection just goes silent. During those

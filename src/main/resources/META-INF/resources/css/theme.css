@@ -13,6 +13,40 @@
    border flips (--accent-ink) so it stays readable on a light background.
    ========================================================================== */
 
+/* --------------------------------------------------------------------------
+   Fonts — defined here once, for every page.
+
+   Two families, and no font file: each list is resolved by the machine that
+   shows the page.
+     --font-ui   the interface — navigation, titles, labels, buttons, lists
+     --mono      what is read character by character or must line up —
+                 values, identifiers, times, log lines
+   A page writes `font-family: var(--font-ui)` or `var(--mono)`, never a list
+   of its own (PageScriptsTest reads the templates).
+   -------------------------------------------------------------------------- */
+:root
+{
+    --font-ui: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    --mono:    "JetBrains Mono", "Fira Code", ui-monospace, Menlo, Consolas, monospace;
+}
+
+/* A button, a field or a list is drawn with the interface font — not with
+   the font the browser keeps for form controls, which is a third one and
+   changes from one browser to the next. Written with :where() so that it
+   weighs nothing: any rule of a page that wants --mono on a field wins. */
+:where( button, input, select, textarea )
+{
+    font-family: var(--font-ui);
+}
+
+/* What a page shows as code — a raw answer, a log, a literal — is drawn with
+   the fixed-width family above, not with the browser's own "monospace",
+   which is yet another font. */
+:where( code, pre, kbd, samp )
+{
+    font-family: var(--mono);
+}
+
 :root
 {
     /* Accent used as TEXT / border (same blue as --accent in the dark theme). */
