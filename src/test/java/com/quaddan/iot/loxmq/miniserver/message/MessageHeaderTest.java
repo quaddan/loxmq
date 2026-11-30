@@ -156,6 +156,24 @@ class MessageHeaderTest
      * buffer is LITTLE-ENDIAN to match the Loxone wire format for the
      * {@code nLen} field, and is flipped to position 0.
      */
+    @Test
+    @DisplayName( "the announced length is an unsigned number" )
+    void announcedLength_isUnsigned()
+    {
+        assertEquals( 35_692L, new MessageHeader( header( BIN_TYPE, ( byte ) 3, ( byte ) 0, ( byte ) 0, 35_692 ) ).announcedLength() );
+        // 0xFFFFFFF0 on the wire: -16 as a Java int, 4 294 967 280 for the Miniserver.
+        assertEquals( 4_294_967_280L, new MessageHeader( header( BIN_TYPE, ( byte ) 2, ( byte ) 0, ( byte ) 0, -16 ) ).announcedLength() );
+    }
+
+    @Test
+    @DisplayName( "info byte: zero = exact length; any flag = estimated (which bit is \"the first\" is not documented)" )
+    void estimatedFlag_anyBit()
+    {
+        assertFalse( new MessageHeader( header( BIN_TYPE, ( byte ) 2, ( byte ) 0x00, ( byte ) 0, 24 ) ).isSizeEstimated() );
+        assertTrue( new MessageHeader( header( BIN_TYPE, ( byte ) 2, ( byte ) 0x01, ( byte ) 0, 24 ) ).isSizeEstimated() );
+        assertTrue( new MessageHeader( header( BIN_TYPE, ( byte ) 2, ( byte ) 0x80, ( byte ) 0, 24 ) ).isSizeEstimated() );
+    }
+
     private static ByteBuffer header( byte binType, byte typeByte, byte info, byte reserved, int nextLength )
     {
         ByteBuffer buf = ByteBuffer.allocate( 8 ).order( ByteOrder.LITTLE_ENDIAN );

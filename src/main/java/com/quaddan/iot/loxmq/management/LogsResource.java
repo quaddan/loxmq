@@ -5,6 +5,7 @@
 
 package com.quaddan.iot.loxmq.management;
 
+import com.quaddan.iot.loxmq.util.logging.LogText;
 import jakarta.ws.rs.DELETE;
 import jakarta.ws.rs.DefaultValue;
 import jakarta.ws.rs.GET;
@@ -62,12 +63,10 @@ import java.util.stream.Stream;
  * </ol>
  *
  * <h3>Tail strategy</h3>
- * For files under {@link #SMALL_FILE_THRESHOLD} bytes we read the whole
- * file then slice the last N lines — simple, fast, no edge cases. For
- * larger files we open the file via {@link RandomAccessFile} and seek
- * backward in 64 KB chunks until we've gathered {@code tail} newlines,
- * then return only the matching trailing window. Caps memory at the
- * tail size (no risk of OOM-ing on a 200 MB rotated log).
+ * The end of a file is read by {@link LogTail}: backwards from the end, a
+ * block at a time, until the wanted number of lines is found. The file is
+ * never loaded whole, whatever its size; one answer holds at most
+ * {@link #MAX_TAIL_LINES} lines and {@link #MAX_TAIL_BYTES} bytes.
  */
 @Path( "/api/v1/logs" )
 @Produces( MediaType.APPLICATION_JSON )
@@ -91,15 +90,16 @@ public class LogsResource
     private static final Pattern ROTATED_FILE_PATTERN =
             Pattern.compile( "[a-z]+\\.log(\\.\\d{4}-\\d{2}-\\d{2}|\\.\\d+)" );
 
-    /** Files below this size are read whole + sliced ; above we use a
-     *  reverse-scan via RandomAccessFile. 10 MB is generous enough for
-     *  most cases on a steady-state binding. */
-    private static final long SMALL_FILE_THRESHOLD = 10L * 1024 * 1024;
-
     /** Hard upper bound on the {@code tail} query param. Prevents an
      *  accidental {@code ?tail=999999999} from blocking the JVM heap
      *  on a multi-million-line file. */
     private static final int MAX_TAIL_LINES = 5_000;
+
+    /** Hard upper bound on the size of one full-tail answer, whatever the
+     *  length of the lines: when the lines asked for weigh more, the oldest
+     *  ones are left out. Keeps a request from holding a whole 20 MB log in
+     *  memory (the Java version runs with a small heap). */
+    static final long MAX_TAIL_BYTES = 8L * 1024 * 1024;
 
     /** Incremental-mode resync threshold. If a client's {@code since} offset is
      *  more than this far behind EOF (e.g. the tab was backgrounded while the
@@ -169,7 +169,9 @@ public class LogsResource
      * of a single log file. Two modes:
      * <ul>
      *   <li>Full-tail ({@code since} absent / &lt; 0): last {@code tail}
-     *       lines (default 500, clamped to [1, {@link #MAX_TAIL_LINES}]).</li>
+     *       lines (default 500, clamped to [1, {@link #MAX_TAIL_LINES}]), and
+     *       at most {@link #MAX_TAIL_BYTES} bytes — the oldest lines are left
+     *       out beyond that.</li>
      *   <li>Incremental ({@code since} &ge; 0): only the bytes appended past
      *       that byte offset, for zero-idle delta polling. If the file
      *       rotated/truncated or the client fell beyond {@link #RESYNC_LIMIT}
@@ -238,7 +240,7 @@ public class LogsResource
                 // behind (backgrounded tab) → resync to a fresh tail rather than
                 // replay the whole backlog. Otherwise just the new bytes.
                 String body = reset
-                        ? tailFile( target, tail )
+                        ? LogTail.lastLines( target, size, tail, MAX_TAIL_BYTES )
                         : new String( readRange( target, since, size ), StandardCharsets.UTF_8 );
                 return Response.ok( body )
                                .type( MediaType.TEXT_PLAIN + ";charset=UTF-8" )
@@ -250,7 +252,9 @@ public class LogsResource
 
             // Full-tail mode (initial load / manual refresh). X-Log-Size carries
             // the current EOF offset so the client can start incremental polling.
-            String content = tailFile( target, tail );
+            // The tail stops at that same offset: what is written meanwhile comes
+            // with the next incremental read, once.
+            String content = LogTail.lastLines( target, size, tail, MAX_TAIL_BYTES );
             return Response.ok( content )
                            .type( MediaType.TEXT_PLAIN + ";charset=UTF-8" )
                            .header( "X-Log-File", name )
@@ -261,7 +265,7 @@ public class LogsResource
         catch ( IOException e )
         {
             LOG.warnf( e, "Failed to read %s", target );
-            return Response.serverError().entity( "read failed: " + e.getMessage() ).build();
+            return Response.serverError().entity( "read failed: " + LogText.reason( e ) ).build();
         }
     }
 
@@ -335,7 +339,7 @@ public class LogsResource
         {
             LOG.warnf( e, "Could not list log directory %s for cleanup", dir );
             return Response.serverError()
-                           .entity( Map.of( "status", "error", "reason", String.valueOf( e.getMessage() ) ) )
+                           .entity( Map.of( "status", "error", "reason", LogText.reason( e ) ) )
                            .build();
         }
         LOG.infof( "Deleted %d rotated log file(s), freed %d bytes", ( Integer ) deleted, ( Long ) freed );
@@ -352,67 +356,6 @@ public class LogsResource
     {
         java.nio.file.Path p = Paths.get( applicationLogPath ).toAbsolutePath().normalize();
         return p.getParent() != null ? p.getParent() : Paths.get( "." ).toAbsolutePath();
-    }
-
-    /** Strategy switch — small file: read-all + slice. Large file:
-     *  reverse-scan to skip the head. */
-    private String tailFile( java.nio.file.Path file, int n ) throws IOException
-    {
-        long size = Files.size( file );
-        if ( size <= SMALL_FILE_THRESHOLD )
-        {
-            List< String > all  = Files.readAllLines( file, StandardCharsets.UTF_8 );
-            int            from = Math.max( 0, all.size() - n );
-            return String.join( "\n", all.subList( from, all.size() ) );
-        }
-        return reverseScanTail( file, n );
-    }
-
-    /**
-     * Read the file from the end, 64 KB at a time, accumulating bytes
-     * until we've collected at least {@code n} newlines (plus a margin
-     * for the partial line we landed in). Then decode + split + return
-     * the last {@code n} lines.
-     */
-    private String reverseScanTail( java.nio.file.Path file, int n ) throws IOException
-    {
-        final int chunk = 64 * 1024;
-        try ( RandomAccessFile raf = new RandomAccessFile( file.toFile(), "r" ) )
-        {
-            long   pos      = raf.length();
-            int    newlines = 0;
-            byte[] buf      = new byte[ chunk ];
-            // Read chunks backwards until we have enough newlines or hit BOF.
-            java.io.ByteArrayOutputStream acc = new java.io.ByteArrayOutputStream();
-            while ( pos > 0 && newlines <= n )
-            {
-                int read = ( int ) Math.min( chunk, pos );
-                pos -= read;
-                raf.seek( pos );
-                raf.readFully( buf, 0, read );
-                // Count newlines in this chunk.
-                for ( int i = 0; i < read; i++ )
-                {
-                    if ( buf[ i ] == '\n' )
-                    { newlines++; }
-                }
-                // Prepend this chunk to the accumulator.
-                java.io.ByteArrayOutputStream next = new java.io.ByteArrayOutputStream( acc.size() + read );
-                next.write( buf, 0, read );
-                acc.writeTo( next );
-                acc = next;
-            }
-            String   text  = acc.toString( StandardCharsets.UTF_8 );
-            String[] lines = text.split( "\n", -1 );
-            int      from  = Math.max( 0, lines.length - n );
-            // Drop the last empty element if the file ended with \n.
-            int to = lines.length;
-            if ( to > 0 && lines[ to - 1 ].isEmpty() )
-            { to--; }
-            if ( from >= to )
-            { return ""; }
-            return String.join( "\n", List.of( lines ).subList( from, to ) );
-        }
     }
 
     /** JSON record for the file-list endpoint. */

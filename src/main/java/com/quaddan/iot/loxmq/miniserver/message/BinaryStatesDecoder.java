@@ -6,6 +6,7 @@
 package com.quaddan.iot.loxmq.miniserver.message;
 
 import com.quaddan.iot.loxmq.config.LoxoneConfig;
+import com.quaddan.iot.loxmq.util.logging.LogText;
 import jakarta.annotation.PostConstruct;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.enterprise.event.Event;
@@ -19,6 +20,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiConsumer;
 
 /**
@@ -35,11 +37,19 @@ import java.util.function.BiConsumer;
  *       {@code nextMessageLength}. Layout depends on the identifier
  *       (see {@code processXxxStates}).</li>
  * </ol>
- * The decoder remembers the last seen header in {@link #currentHeader}; the
- * next call to {@link #decode(ByteBuffer, long)} that doesn't look like a
- * header is interpreted as the payload for that header. This matches the
- * Loxone wire protocol exactly — we don't multiplex multiple in-flight types
- * because the Miniserver never interleaves.
+ * The header in hand is kept by the {@link MessageGate}; the next call to
+ * {@link #decode(ByteBuffer, long)} that doesn't look like a header is
+ * interpreted as the payload for that header. This matches the Loxone wire
+ * protocol exactly — we don't multiplex multiple in-flight types because the
+ * Miniserver never interleaves.
+ *
+ * <h3>A payload is held against its header</h3>
+ * Before a payload is decoded the {@link MessageGate} holds it against the
+ * header that announced it — one payload per header, the size received equal
+ * to the announced length. A payload that fails is counted and logged there;
+ * with {@code loxone.miniserver.header-check=enforce} (the default) it is not
+ * decoded and counts as a decoding failure here. See {@link MessageGate} for
+ * the rules and for what was measured on a real Miniserver.
  *
  * <h3>Filtering</h3>
  * Payloads whose identifier isn't in
@@ -48,28 +58,34 @@ import java.util.function.BiConsumer;
  *
  * <h3>Error handling</h3>
  * Malformed frames (size not a multiple of 24 for value-states, truncated
- * UUIDs, etc.) fire a {@link DecodingFailureEvent} and abort the current
- * payload. The session itself stays up — the next frame pair has a fresh
- * chance.
+ * UUIDs, an entry count that does not fit in the frame, etc.) fire a
+ * {@link DecodingFailureEvent} and abort the current payload. The session
+ * itself stays up — the next frame pair has a fresh chance. This holds for
+ * ANY failure: {@link #decode(ByteBuffer, long)} never throws, whatever the
+ * frame contains. An undecodable frame must not tear the session down — the
+ * Miniserver would send the same frame again after the reconnect, and the
+ * binding would loop.
  *
- * <h3>Threading</h3>
+ * <h3>Several events per table</h3>
+ * Spec "Communicating with the Miniserver" §Event-Tables: "One actual
+ * message can contain multiple events". This applies to all four table
+ * types, so the DayTimer and Weather processors loop over the payload just
+ * like the Value and Text ones, and fire one event per entry.
+ *
+ * <h3>Threading and ordering</h3>
  * The decoder is called from the WebSocket reader thread (one per session).
- * Quarkus / ArC guarantees the {@code @ApplicationScoped} singleton, so the
- * {@code currentHeader} field is mutated by exactly one thread. The CDI
+ * It keeps no state of its own between two frames — the header in hand is in
+ * the {@link MessageGate}. The state
  * events are fired with {@code fireAsync} so the WS reader thread doesn't
- * block on subscribers (the MQTT publisher can take milliseconds
- * to flush a batch).
+ * block on subscribers, and through the {@link StateEventDispatcher} so they
+ * are delivered on ONE thread in the order they were decoded — two updates
+ * of the same state can never be published inverted.
  */
 @ApplicationScoped
 public class BinaryStatesDecoder
 {
     private static final Logger LOG     = Logger.getLogger( BinaryStatesDecoder.class );
     private static final String VERSION = "1.0";
-
-    /** Instance field (not static — ArC's ApplicationScoped already
-     *  guarantees singleton lifetime, and a static would leak across hot
-     *  reloads in dev mode). */
-    private MessageHeader currentHeader;
 
     private final HashMap< Integer, BiConsumer< ByteBuffer, Long > > availableMessageTypesFunction = HashMap.newHashMap( 4 );
 
@@ -87,8 +103,16 @@ public class BinaryStatesDecoder
      * a frame arriving before {@link #init()} is simply dropped, never NPEs. */
     private Set< Integer > statesToDecode = Set.of();
 
+    /** Number of binary frames that could not be decoded since start-up —
+     *  read by the tests and available for the dashboard / metrics. */
+    private final AtomicLong decodingFailures = new AtomicLong();
+
     @Inject
     LoxoneConfig                              config;
+    @Inject
+    MessageGate                               gate;
+    @Inject
+    StateEventDispatcher                      dispatcher;
     @Inject
     Event< ValueStatesEvent >                 valueStatesEvent;
     @Inject
@@ -140,6 +164,57 @@ public class BinaryStatesDecoder
      */
     public void decode( ByteBuffer message, long timestamp )
     {
+        try
+        {
+            doDecode( message, timestamp );
+        }
+        catch ( RuntimeException e )
+        {
+            // Contract (see class javadoc § Error handling): whatever the
+            // frame contains, decoding never throws. Anything the processors
+            // did not turn into a DecodingFailureEvent themselves — a buffer
+            // underflow, a bad position, a failing synchronous observer —
+            // ends here: the frame is dropped, the session stays up.
+            LOG.warnf( e, "Binary frame could not be decoded (size=%d) — dropped",
+                       ( Integer ) ( message == null ? 0 : message.limit() ) );
+            reportFailure( "Undecodable binary frame: " + e, e );
+        }
+    }
+
+    /** Number of frames dropped because they could not be decoded. */
+    public long decodingFailures()
+    {
+        return decodingFailures.get();
+    }
+
+    /**
+     * A message was dropped before it reached the decoder — by the transport,
+     * while it was being received (it grew past the length its header
+     * announced, or past the ceiling of the connection). It counts as a
+     * message that could not be read.
+     */
+    public void messageDropped( String reason )
+    {
+        reportFailure( reason, null );
+    }
+
+    /** Count a decoding failure and tell the (synchronous) observers. Never
+     *  throws — a failing observer must not undo the containment above. */
+    private void reportFailure( String reason, Exception cause )
+    {
+        decodingFailures.incrementAndGet();
+        try
+        {
+            decodingFailureEvent.fire( new DecodingFailureEvent( reason, cause ) );
+        }
+        catch ( RuntimeException observerFailure )
+        {
+            LOG.debugf( observerFailure, "A DecodingFailureEvent observer threw — ignored" );
+        }
+    }
+
+    private void doDecode( ByteBuffer message, long timestamp )
+    {
         message.order( ByteOrder.LITTLE_ENDIAN );
 
         if ( LOG.isTraceEnabled() )
@@ -153,10 +228,11 @@ public class BinaryStatesDecoder
         if ( ( MessageHeader.getMessageHeaderLength() == message.limit() )
              && ( message.get( 0 ) == ( byte ) MessageHeader.getDefaultBinType() ) )
         {
-            currentHeader = new MessageHeader( message );
-            LOG.tracef( "🔒 ⇨ %s", currentHeader );
+            MessageHeader header = new MessageHeader( message );
+            gate.header( header );
+            LOG.tracef( "🔒 ⇨ %s", header );
 
-            if ( currentHeader.isKeepaliveResponse() )
+            if ( header.isKeepaliveResponse() )
             {
                 LOG.trace( "🔓 ⇨ KEEP ALIVE RESPONSE message received." );
                 // Fire async so the WS reader thread isn't blocked by the
@@ -168,30 +244,50 @@ public class BinaryStatesDecoder
                         new MiniserverKeepAliveResponseEvent(
                                 java.time.Instant.ofEpochMilli( timestamp ) ) );
             }
-            if ( currentHeader.isOutOfServiceMessage() )
+            if ( header.isOutOfServiceMessage() )
             {
-                // Miniserver about to reboot — connection will be closed with
-                // RFC code 1000 right after. Fire an async event so the MQTT
-                // publisher can notify downstream consumers; the
-                // session itself is torn down by the WS close handler.
+                // Miniserver about to reboot — the connection will be closed
+                // right after. The event is fired TWICE on purpose, because
+                // CDI keeps the two kinds of observers apart: fire() reaches
+                // only @Observes methods, fireAsync() only @ObservesAsync ones.
+                //   - fire(): SessionOrchestrator arms its out-of-service
+                //     reconnect cadence. It must be done BEFORE the close of
+                //     this same connection is handled, hence synchronous.
+                //   - fireAsync(): the MQTT publisher notifies downstream
+                //     consumers without holding the WS reader thread.
+                // The session itself is torn down by the WS close handler.
                 LOG.info( "🔓 ⇨ OUT OF SERVICE message received." );
-                outOfServiceEvent.fireAsync( new MiniserverOutOfServiceEvent( timestamp ) );
+                MiniserverOutOfServiceEvent outOfService = new MiniserverOutOfServiceEvent( timestamp );
+                outOfServiceEvent.fire( outOfService );
+                outOfServiceEvent.fireAsync( outOfService );
             }
             return;
         }
 
-        if ( currentHeader == null )
+        // Held against the header that announced it BEFORE anything is
+        // decoded: one payload per header, the size received equal to the
+        // announced length. The gate counts and logs what does not match.
+        MessageHeader       header  = gate.current();
+        MessageGate.Verdict verdict = gate.binary( message.limit() );
+        if ( header == null )
         {
-            LOG.warnf( "Payload frame received without a preceding header (size=%d) — dropped",
-                       ( Integer ) message.limit() );
+            // No header at all (start of a session): there is no type to
+            // decode it with, whatever the setting.
+            reportFailure( "Payload frame received without a preceding header (size=" + message.limit() + ")", null );
+            return;
+        }
+        if ( verdict.refused() )
+        {
+            reportFailure( "Payload does not match its header (" + header.getNextMessageType() + "): "
+                           + verdict.problem(), null );
             return;
         }
 
-        int identifier = currentHeader.getNextMessageType().getValue();
+        int identifier = header.getNextMessageType().getValue();
         if ( !statesToDecode.contains( identifier ) )
         {
             LOG.tracef( "Payload for identifier %d (%s) filtered out by states-to-decode",
-                        ( Integer ) identifier, currentHeader.getNextMessageType() );
+                        ( Integer ) identifier, header.getNextMessageType() );
             return;
         }
 
@@ -199,10 +295,27 @@ public class BinaryStatesDecoder
         if ( processor == null )
         {
             LOG.warnf( "No processor for identifier %d (%s) — frame dropped",
-                       ( Integer ) identifier, currentHeader.getNextMessageType() );
+                       ( Integer ) identifier, header.getNextMessageType() );
             return;
         }
         processor.accept( message, timestamp );
+    }
+
+    /**
+     * One line that says what a binary frame is — the content of a header,
+     * or the size of anything else. For traces only: nothing is decoded.
+     */
+    public static String describeFrame( byte[] frame )
+    {
+        if ( frame == null )
+        {
+            return "no frame";
+        }
+        if ( frame.length == MessageHeader.getMessageHeaderLength() && frame[ 0 ] == ( byte ) MessageHeader.getDefaultBinType() )
+        {
+            return new MessageHeader( ByteBuffer.wrap( frame ).order( ByteOrder.LITTLE_ENDIAN ) ).toString();
+        }
+        return frame.length + " bytes";
     }
 
     // ---------------------------------------------------------------------
@@ -221,7 +334,7 @@ public class BinaryStatesDecoder
         {
             String reason = "EVENT_TABLE_OF_VALUE_STATES size must be divisible by 24 because that is the size in bytes of one VALUE_EVENT. But current size is NOT! -> " + capacity;
             LOG.warn( reason );
-            decodingFailureEvent.fire( new DecodingFailureEvent( reason, null ) );
+            reportFailure( reason, null );
             return;
         }
 
@@ -238,7 +351,7 @@ public class BinaryStatesDecoder
             catch ( BinaryStatesDecodingException e )
             {
                 LOG.warnf( e, "Could not decode value-state at position %d", ( Integer ) position );
-                decodingFailureEvent.fire( new DecodingFailureEvent( e.getMessage(), e ) );
+                reportFailure( LogText.reason( e ), e );
                 return;
             }
         }
@@ -248,7 +361,7 @@ public class BinaryStatesDecoder
                         new DecodedMessages.Header( VERSION, timestamp, config.miniserver().app().id(),
                                                     MessageType.EVENT_TABLE_OF_VALUE_STATES.getValue(),
                                                     numberOfValueState ),
-                        values ) ) );
+                        values ) ), dispatcher.options() );
     }
 
     // ---------------------------------------------------------------------
@@ -282,7 +395,17 @@ public class BinaryStatesDecoder
             catch ( BinaryStatesDecodingException e )
             {
                 LOG.warnf( e, "Could not decode text-state UUID at position %d", ( Integer ) nextPosition );
-                decodingFailureEvent.fire( new DecodingFailureEvent( e.getMessage(), e ) );
+                reportFailure( LogText.reason( e ), e );
+                return;
+            }
+
+            // 16 bytes of uuidIcon + 4 bytes of textLength must follow.
+            if ( message.remaining() < 16 + 4 )
+            {
+                String reason = "EVENT_TABLE_OF_TEXT_STATES truncated after UUID " + uuid + ": "
+                                + message.remaining() + " bytes left, 20 needed";
+                LOG.warn( reason );
+                reportFailure( reason, null );
                 return;
             }
 
@@ -301,7 +424,7 @@ public class BinaryStatesDecoder
             catch ( BinaryStatesDecodingException e )
             {
                 LOG.warnf( e, "Could not decode text-state body of length %d", ( Integer ) textLength );
-                decodingFailureEvent.fire( new DecodingFailureEvent( e.getMessage(), e ) );
+                reportFailure( LogText.reason( e ), e );
                 return;
             }
 
@@ -318,125 +441,174 @@ public class BinaryStatesDecoder
                         new DecodedMessages.Header( VERSION, timestamp, config.miniserver().app().id(),
                                                     MessageType.EVENT_TABLE_OF_TEXT_STATES.getValue(),
                                                     weight ),
-                        values ) ) );
+                        values ) ), dispatcher.options() );
     }
 
     // ---------------------------------------------------------------------
     //  Identifier 4 — DayTimer-States
-    //  Wire layout:
+    //  A table holds one or more daytimer events. Wire layout of ONE event:
     //    16 bytes UUID + 8 bytes defaultValue (double)
-    //    + 4 bytes numberOfDayTimerState
-    //    + N × ( 4 mode + 4 fromTime + 4 toTime + 4 needActivate + 8 value )
+    //    + 4 bytes nrEntries
+    //    + nrEntries × ( 4 mode + 4 fromTime + 4 toTime + 4 needActivate + 8 value )
+    //  One DayTimerStatesEvent is fired per daytimer.
     // ---------------------------------------------------------------------
     void processDayTimerStates( final ByteBuffer message, final long timestamp )
     {
         LOG.trace( "EVENT_TABLE_OF_DAYTIMER_STATES message received." );
 
-        String uuid;
-        try
+        final int EVENT_HEAD_SIZE = 16 + 8 + 4;
+        final int ENTRY_SIZE      = 4 + 4 + 4 + 4 + 8;
+
+        while ( message.hasRemaining() )
         {
-            uuid = MessageHelper.getUUID( message );
+            if ( message.remaining() < EVENT_HEAD_SIZE )
+            {
+                String reason = "EVENT_TABLE_OF_DAYTIMER_STATES truncated: " + message.remaining()
+                                + " bytes left, a daytimer event needs at least " + EVENT_HEAD_SIZE;
+                LOG.warn( reason );
+                reportFailure( reason, null );
+                return;
+            }
+
+            String uuid;
+            try
+            {
+                uuid = MessageHelper.getUUID( message );
+            }
+            catch ( BinaryStatesDecodingException e )
+            {
+                LOG.warn( "Could not decode daytimer-states UUID", e );
+                reportFailure( LogText.reason( e ), e );
+                return;
+            }
+
+            final double defaultValue          = message.getDouble();
+            final int    numberOfDayTimerState = message.getInt();
+
+            if ( numberOfDayTimerState < 0
+                 || ( long ) numberOfDayTimerState * ENTRY_SIZE > message.remaining() )
+            {
+                String reason = "EVENT_TABLE_OF_DAYTIMER_STATES announces " + numberOfDayTimerState
+                                + " entries for daytimer " + uuid + " but only " + message.remaining()
+                                + " bytes are left";
+                LOG.warn( reason );
+                reportFailure( reason, null );
+                return;
+            }
+
+            List< DecodedMessages.DayTimerState > values = new ArrayList<>( numberOfDayTimerState );
+
+            for ( int index = 0; index < numberOfDayTimerState; index++ )
+            {
+                int     mode                         = message.getInt();
+                int     fromTimeMinutesSinceMidnight = message.getInt();
+                int     toTimeMinutesSinceMidnight   = message.getInt();
+                boolean needActivate                 = message.getInt() != 0;
+                double  value                        = message.getDouble();
+
+                values.add( new DecodedMessages.DayTimerState( mode,
+                                                               fromTimeMinutesSinceMidnight,
+                                                               toTimeMinutesSinceMidnight,
+                                                               needActivate,
+                                                               value ) );
+            }
+
+            dayTimerStatesEvent.fireAsync( new DayTimerStatesEvent(
+                    new DecodedMessages.DayTimerStates(
+                            new DecodedMessages.Header( VERSION, timestamp, config.miniserver().app().id(),
+                                                        MessageType.EVENT_TABLE_OF_DAYTIMER_STATES.getValue(),
+                                                        numberOfDayTimerState ),
+                            uuid,
+                            defaultValue,
+                            numberOfDayTimerState,
+                            values ) ), dispatcher.options() );
         }
-        catch ( BinaryStatesDecodingException e )
-        {
-            LOG.warn( "Could not decode daytimer-states UUID", e );
-            decodingFailureEvent.fire( new DecodingFailureEvent( e.getMessage(), e ) );
-            return;
-        }
-
-        final double defaultValue          = message.getDouble();
-        final int    numberOfDayTimerState = message.getInt();
-
-        int                                   mode, fromTimeMinutesSinceMidnight, toTimeMinutesSinceMidnight;
-        boolean                               needActivate;
-        double                                value;
-        List< DecodedMessages.DayTimerState > values = new ArrayList<>( 30 );
-
-        for ( int index = 0; index < numberOfDayTimerState; index++ )
-        {
-            mode                         = message.getInt();
-            fromTimeMinutesSinceMidnight = message.getInt();
-            toTimeMinutesSinceMidnight   = message.getInt();
-            needActivate                 = message.getInt() != 0;
-            value                        = message.getDouble();
-
-            values.add( new DecodedMessages.DayTimerState( mode,
-                                                           fromTimeMinutesSinceMidnight,
-                                                           toTimeMinutesSinceMidnight,
-                                                           needActivate,
-                                                           value ) );
-        }
-
-        dayTimerStatesEvent.fireAsync( new DayTimerStatesEvent(
-                new DecodedMessages.DayTimerStates(
-                        new DecodedMessages.Header( VERSION, timestamp, config.miniserver().app().id(),
-                                                    MessageType.EVENT_TABLE_OF_DAYTIMER_STATES.getValue(),
-                                                    numberOfDayTimerState ),
-                        uuid,
-                        defaultValue,
-                        numberOfDayTimerState,
-                        values ) ) );
     }
 
     // ---------------------------------------------------------------------
     //  Identifier 7 — Weather-States
-    //  Wire layout:
-    //    16 bytes UUID + 4 bytes lastUpdate + 4 bytes numberOfWeatherState
-    //    + N × ( 5 × int + 6 × double )
+    //  A table holds one or more weather events. Wire layout of ONE event:
+    //    16 bytes UUID + 4 bytes lastUpdate + 4 bytes nrEntries
+    //    + nrEntries × ( 5 × int + 6 × double )
+    //  One WeatherStatesEvent is fired per weather source.
     // ---------------------------------------------------------------------
     void processWeatherStates( final ByteBuffer message, final long timestamp )
     {
         LOG.trace( "EVENT_TABLE_OF_WEATHER_STATES message received." );
 
-        String uuid;
-        try
+        final int EVENT_HEAD_SIZE = 16 + 4 + 4;
+        final int ENTRY_SIZE      = 5 * 4 + 6 * 8;
+
+        while ( message.hasRemaining() )
         {
-            uuid = MessageHelper.getUUID( message );
+            if ( message.remaining() < EVENT_HEAD_SIZE )
+            {
+                String reason = "EVENT_TABLE_OF_WEATHER_STATES truncated: " + message.remaining()
+                                + " bytes left, a weather event needs at least " + EVENT_HEAD_SIZE;
+                LOG.warn( reason );
+                reportFailure( reason, null );
+                return;
+            }
+
+            String uuid;
+            try
+            {
+                uuid = MessageHelper.getUUID( message );
+            }
+            catch ( BinaryStatesDecodingException e )
+            {
+                LOG.warn( "Could not decode weather-states UUID", e );
+                reportFailure( LogText.reason( e ), e );
+                return;
+            }
+
+            final int lastUpdate           = message.getInt();
+            final int numberOfWeatherState = message.getInt();
+
+            if ( numberOfWeatherState < 0
+                 || ( long ) numberOfWeatherState * ENTRY_SIZE > message.remaining() )
+            {
+                String reason = "EVENT_TABLE_OF_WEATHER_STATES announces " + numberOfWeatherState
+                                + " entries for " + uuid + " but only " + message.remaining()
+                                + " bytes are left";
+                LOG.warn( reason );
+                reportFailure( reason, null );
+                return;
+            }
+
+            List< DecodedMessages.WeatherState > values = new ArrayList<>( numberOfWeatherState );
+
+            for ( int index = 0; index < numberOfWeatherState; index++ )
+            {
+                int    timeStamp            = message.getInt();
+                int    weatherType          = message.getInt();
+                int    windDirection        = message.getInt();
+                int    solarRadiation       = message.getInt();
+                int    relativeHumidity     = message.getInt();
+                double temperature          = message.getDouble();
+                double perceivedTemperature = message.getDouble();
+                double dewPoint             = message.getDouble();
+                double precipitation        = message.getDouble();
+                double windSpeed            = message.getDouble();
+                double barometricPressure   = message.getDouble();
+
+                values.add( new DecodedMessages.WeatherState( timeStamp, weatherType, windDirection,
+                                                              solarRadiation, relativeHumidity,
+                                                              temperature, perceivedTemperature,
+                                                              dewPoint, precipitation, windSpeed,
+                                                              barometricPressure ) );
+            }
+
+            weatherStatesEvent.fireAsync( new WeatherStatesEvent(
+                    new DecodedMessages.WeatherStates(
+                            new DecodedMessages.Header( VERSION, timestamp, config.miniserver().app().id(),
+                                                        MessageType.EVENT_TABLE_OF_WEATHER_STATES.getValue(),
+                                                        numberOfWeatherState ),
+                            uuid,
+                            lastUpdate,
+                            numberOfWeatherState,
+                            values ) ), dispatcher.options() );
         }
-        catch ( BinaryStatesDecodingException e )
-        {
-            LOG.warn( "Could not decode weather-states UUID", e );
-            decodingFailureEvent.fire( new DecodingFailureEvent( e.getMessage(), e ) );
-            return;
-        }
-
-        final int lastUpdate           = message.getInt();
-        final int numberOfWeatherState = message.getInt();
-
-        int                                  timeStamp, weatherType, windDirection, solarRadiation, relativeHumidity;
-        double                               temperature, perceivedTemperature, dewPoint, precipitation, windSpeed, barometricPressure;
-        List< DecodedMessages.WeatherState > values = new ArrayList<>( 30 );
-
-        for ( int index = 0; index < numberOfWeatherState; index++ )
-        {
-            timeStamp            = message.getInt();
-            weatherType          = message.getInt();
-            windDirection        = message.getInt();
-            solarRadiation       = message.getInt();
-            relativeHumidity     = message.getInt();
-            temperature          = message.getDouble();
-            perceivedTemperature = message.getDouble();
-            dewPoint             = message.getDouble();
-            precipitation        = message.getDouble();
-            windSpeed            = message.getDouble();
-            barometricPressure   = message.getDouble();
-
-            values.add( new DecodedMessages.WeatherState( timeStamp, weatherType, windDirection,
-                                                          solarRadiation, relativeHumidity,
-                                                          temperature, perceivedTemperature,
-                                                          dewPoint, precipitation, windSpeed,
-                                                          barometricPressure ) );
-        }
-
-        weatherStatesEvent.fireAsync( new WeatherStatesEvent(
-                new DecodedMessages.WeatherStates(
-                        new DecodedMessages.Header( VERSION, timestamp, config.miniserver().app().id(),
-                                                    MessageType.EVENT_TABLE_OF_WEATHER_STATES.getValue(),
-                                                    numberOfWeatherState ),
-                        uuid,
-                        lastUpdate,
-                        numberOfWeatherState,
-                        values ) ) );
     }
 
     @Override

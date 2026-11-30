@@ -86,8 +86,11 @@ import java.util.concurrent.atomic.AtomicBoolean;
  *   <li>Text / DayTimer / Weather state events — only Value (id=2) is
  *       auto-broadcast. The decoding logic for the other three is
  *       unit-tested in {@code BinaryStatesDecoderTest}.</li>
- *   <li>Token refresh + killtoken — handled in-JVM by
- *       {@code TokenRefreshSchedulerTest}.</li>
+ *   <li>Token refresh — handled in-JVM by {@code SessionOrchestratorTest}.
+ *       A {@code killtoken} IS handled here, the way a real Miniserver was
+ *       seen to (Gen2, firmware 17.3.11.12): no reply, the WebSocket closed
+ *       with a normal closure. The program sends one whenever it closes a
+ *       session on purpose.</li>
  * </ul>
  */
 public final class FakeMiniserverFullResource implements QuarkusTestResourceLifecycleManager
@@ -211,6 +214,32 @@ public final class FakeMiniserverFullResource implements QuarkusTestResourceLife
     private static final String GENERIC_OK_RESPONSE = """
                                                       {"LL":{"control":"jdev/sps/generic","value":"ok","Code":"200"}}""";
 
+    // =====================================================================
+    //  System fixtures (System page, SD-card self-test)
+    //    GET /jdev/sys/cpu?autht=...&user=...     — a command of the System page
+    //    GET /jdev/sys/sdtest  + Authorization    — the SD-card self-test
+    // =====================================================================
+
+    /** What {@link #SYS_CPU_RESPONSE} carries as its value. Made up: the tests
+     *  only check that the reply reaches the caller as the Miniserver sent it. */
+    public static final String SYS_CPU_VALUE = "7%";
+
+    /** {@code jdev/sys/cpu} reply — one read-only command of the System page. */
+    private static final String SYS_CPU_RESPONSE = """
+                                                   {"LL":{"control":"dev/sys/cpu","value":"7%","Code":"200"}}""";
+
+    /** The report of {@link #SD_TEST_RESPONSE}: the beginning and the end are
+     *  the report quoted in {@code SdCardStatus}; the four counters in the
+     *  middle carry the names that class leaves out, with made-up values. */
+    public static final String SD_TEST_REPORT =
+            "SD Performance: Read: 7182kB/s, Write: 6808kB/s, No error (0 0), Usage: 0.00%, Used: 1%, "
+            + "UsedForSlcArea: 2, UsedForMlcArea: 3, UsedSlcSpareBlock: 4, UsedMlcSpareBlock: 5, PowerOnCycles: 187";
+
+    /** {@code jdev/sys/sdtest} reply — sent only to a request that carries
+     *  HTTP Basic credentials, as the real self-test request does. */
+    private static final String SD_TEST_RESPONSE =
+            "{\"LL\":{\"control\":\"dev/sys/sdtest\",\"value\":\"" + SD_TEST_REPORT + "\",\"Code\":\"200\"}}";
+
     private Vertx      vertx;
     private HttpServer server;
 
@@ -237,6 +266,29 @@ public final class FakeMiniserverFullResource implements QuarkusTestResourceLife
     private static volatile SecretKey       decryptedAesKey;
     private static volatile IvParameterSpec decryptedIv;
     private static final    List< String >  decryptedCommands = new CopyOnWriteArrayList<>();
+
+    /** When set, the fake still accepts WebSocket connections but answers
+     *  nothing — a Miniserver that went silent. Volatile: flipped by the IT
+     *  thread, read on the Vert.x event loop. */
+    private static volatile boolean silent = false;
+
+    /** Make the fake stop (or resume) answering on its WebSocket. */
+    public static void silent( boolean on ) { silent = on; }
+
+    /** Extra application settings asked by the IT through
+     *  {@code @QuarkusTestResource(initArgs = …)} — returned by
+     *  {@link #start()} together with the fake's own host and port. */
+    private final Map< String, String > extraConfig = new java.util.HashMap<>();
+
+    @Override
+    public void init( Map< String, String > initArgs )
+    {
+        extraConfig.clear();
+        if ( initArgs != null )
+        {
+            extraConfig.putAll( initArgs );
+        }
+    }
 
     public static String host() { return miniserverHost; }
 
@@ -343,6 +395,21 @@ public final class FakeMiniserverFullResource implements QuarkusTestResourceLife
                                        {
                                            case "/jdev/cfg/apiKey" -> req.response().end( API_KEY_RESPONSE );
                                            case "/jdev/sys/getPublicKey" -> req.response().end( publicKeyResponse );
+                                           // A read-only command of the System page.
+                                           case "/jdev/sys/cpu" -> req.response().end( SYS_CPU_RESPONSE );
+                                           // The SD-card self-test: HTTP Basic, or 401 like a Miniserver.
+                                           case "/jdev/sys/sdtest" ->
+                                           {
+                                               String authorization = req.getHeader( "Authorization" );
+                                               if ( authorization != null && authorization.startsWith( "Basic " ) )
+                                               {
+                                                   req.response().end( SD_TEST_RESPONSE );
+                                               }
+                                               else
+                                               {
+                                                   req.response().setStatusCode( 401 ).end();
+                                               }
+                                           }
                                            default ->
                                            {
                                                // getkey2/{user} — variable suffix, prefix-match.
@@ -396,6 +463,10 @@ public final class FakeMiniserverFullResource implements QuarkusTestResourceLife
                                          AtomicBoolean getjwtSeen = new AtomicBoolean( false );
                                          ws.textMessageHandler( text ->
                                                                 {
+                                                                    if ( silent )
+                                                                    {
+                                                                        return;     // connection open, no answer
+                                                                    }
                                                                     // Route by command substring. Content-based, not
                                                                     // counter-based — survives the cache-hit vs cache-miss
                                                                     // path the orchestrator might take on LoxAPP3.
@@ -410,7 +481,7 @@ public final class FakeMiniserverFullResource implements QuarkusTestResourceLife
                                                                         // empty for that run.
                                                                         try { unwrapSessionKey( text ); }
                                                                         catch ( RuntimeException ignored ) { /* see comment */ }
-                                                                        ws.writeTextMessage( keyExchangeReply );
+                                                                        sendText( ws, keyExchangeReply );
                                                                     }
                                                                     else if ( text.contains( "jdev/sys/enc/" ) )
                                                                     {
@@ -424,7 +495,14 @@ public final class FakeMiniserverFullResource implements QuarkusTestResourceLife
                                                                         }
                                                                         if ( getjwtSeen.compareAndSet( false, true ) )
                                                                         {
-                                                                            ws.writeTextMessage( getjwtReply );
+                                                                            sendText( ws, getjwtReply );
+                                                                        }
+                                                                        else if ( plain != null && plain.startsWith( "jdev/sys/killtoken/" ) )
+                                                                        {
+                                                                            // The program cancels its token before it closes
+                                                                            // the session. A real Miniserver sends no reply:
+                                                                            // it closes the connection (code 1000).
+                                                                            ws.close( ( short ) 1000, "normally closed" );
                                                                         }
                                                                         else
                                                                         {
@@ -432,20 +510,20 @@ public final class FakeMiniserverFullResource implements QuarkusTestResourceLife
                                                                             // command-response. The orchestrator's
                                                                             // onText/RUNNING fires this verbatim as a
                                                                             // MiniserverCommandResponseEvent.
-                                                                            ws.writeTextMessage( commandResponseReply );
+                                                                            sendText( ws, commandResponseReply );
                                                                         }
                                                                     }
                                                                     else if ( text.contains( "LoxAPPversion3" ) )
                                                                     {
-                                                                        ws.writeTextMessage( loxAppVersionReply );
+                                                                        sendText( ws, loxAppVersionReply );
                                                                     }
                                                                     else if ( text.contains( "data/LoxAPP3.json" ) )
                                                                     {
-                                                                        ws.writeTextMessage( loxApp3Reply );
+                                                                        sendStructureFile( ws, loxApp3Reply );
                                                                     }
                                                                     else if ( text.contains( "enablebinstatusupdate" ) )
                                                                     {
-                                                                        ws.writeTextMessage( enableBinReply );
+                                                                        sendText( ws, enableBinReply );
 
                                                                         // Emit a canned Value-State event-table right after
                                                                         // ack. Two consecutive binary frames per the
@@ -479,12 +557,12 @@ public final class FakeMiniserverFullResource implements QuarkusTestResourceLife
 
             miniserverHost = "127.0.0.1";
             miniserverPort = server.actualPort();
-            return Map.of(
-                    "loxone.miniserver.connection.host", miniserverHost,
-                    "loxone.miniserver.connection.port", String.valueOf( miniserverPort ),
-                    // HTTP-only — Vert.x without TLS config can't serve https/wss.
-                    "loxone.miniserver.connection.secure", "false"
-                         );
+            Map< String, String > config = new java.util.HashMap<>( extraConfig );
+            config.put( "loxone.miniserver.connection.host", miniserverHost );
+            config.put( "loxone.miniserver.connection.port", String.valueOf( miniserverPort ) );
+            // HTTP-only — Vert.x without TLS config can't serve https/wss.
+            config.put( "loxone.miniserver.connection.secure", "false" );
+            return config;
         }
         catch ( Exception e )
         {
@@ -515,6 +593,7 @@ public final class FakeMiniserverFullResource implements QuarkusTestResourceLife
         }
         miniserverHost = null;
         miniserverPort = null;
+        silent         = false;
 
         // Reset the crypto round-trip state so the next IT class doesn't
         // inherit decrypted commands from this one.
@@ -676,13 +755,47 @@ public final class FakeMiniserverFullResource implements QuarkusTestResourceLife
      */
     private static Buffer buildValueStateHeader( int payloadLength )
     {
+        return buildHeader( 0x02, false, payloadLength );
+    }
+
+    /**
+     * An 8-byte message header (§Message Header): {@code 0x03}, the
+     * identifier, the info byte (1 = the length is only estimated), a
+     * reserved byte, the length of the message that follows.
+     */
+    private static Buffer buildHeader( int identifier, boolean estimated, int length )
+    {
         ByteBuffer bb = ByteBuffer.allocate( 8 ).order( ByteOrder.LITTLE_ENDIAN );
         bb.put( ( byte ) 0x03 );
-        bb.put( ( byte ) 0x02 );
+        bb.put( ( byte ) identifier );
+        bb.put( ( byte ) ( estimated ? 0x01 : 0x00 ) );
         bb.put( ( byte ) 0x00 );
-        bb.put( ( byte ) 0x00 );
-        bb.putInt( payloadLength );
+        bb.putInt( length );
         return Buffer.buffer( bb.array() );
+    }
+
+    /**
+     * A text message the way a Miniserver sends it: its header first —
+     * identifier 0 (Text-Message), the length of the text in bytes — then
+     * the text. Measured on a real one: 35 text messages out of 35.
+     */
+    private static void sendText( ServerWebSocket ws, String text )
+    {
+        ws.writeBinaryMessage( buildHeader( 0x00, false, text.getBytes( StandardCharsets.UTF_8 ).length ) );
+        ws.writeTextMessage( text );
+    }
+
+    /**
+     * The structure file the way a Miniserver sends it: a header of
+     * identifier 1 (Binary File) whose length is only estimated, at once the
+     * exact header, then the file — as a text message.
+     */
+    private static void sendStructureFile( ServerWebSocket ws, String json )
+    {
+        int bytes = json.getBytes( StandardCharsets.UTF_8 ).length;
+        ws.writeBinaryMessage( buildHeader( 0x01, true, bytes + 484 ) );
+        ws.writeBinaryMessage( buildHeader( 0x01, false, bytes ) );
+        ws.writeTextMessage( json );
     }
 
     /**

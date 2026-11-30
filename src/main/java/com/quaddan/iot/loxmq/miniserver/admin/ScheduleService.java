@@ -5,13 +5,12 @@
 
 package com.quaddan.iot.loxmq.miniserver.admin;
 
+import com.quaddan.iot.loxmq.miniserver.http.UrlPath;
 import com.fasterxml.jackson.databind.JsonNode;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
 
-import java.net.URLEncoder;
-import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -89,10 +88,10 @@ public class ScheduleService
         validateName( name );
         validateCalModeAttr( calModeAttr );
         String cmd = "calendarcreateentry/"
-                     + URLEncoder.encode( name, StandardCharsets.UTF_8 ) + "/"
+                     + UrlPath.component( name ) + "/"
                      + operatingMode + "/"
                      + calMode.code() + "/"
-                     + URLEncoder.encode( calModeAttr, StandardCharsets.UTF_8 );
+                     + UrlPath.component( calModeAttr );
         JsonNode ll = adminClient.sendAndAwait( cmd, DEFAULT_TIMEOUT );
         requireOk( ll, cmd );
     }
@@ -110,15 +109,15 @@ public class ScheduleService
                         CalendarMode calMode,
                         String calModeAttr )
     {
-        validateUuid( uuid );
+        AdminInput.requireUuid( uuid );
         validateName( name );
         validateCalModeAttr( calModeAttr );
         String cmd = "calendarupdateentry/"
                      + uuid + "/"
-                     + URLEncoder.encode( name, StandardCharsets.UTF_8 ) + "/"
+                     + UrlPath.component( name ) + "/"
                      + operatingMode + "/"
                      + calMode.code() + "/"
-                     + URLEncoder.encode( calModeAttr, StandardCharsets.UTF_8 );
+                     + UrlPath.component( calModeAttr );
         JsonNode ll = adminClient.sendAndAwait( cmd, DEFAULT_TIMEOUT );
         requireOk( ll, cmd );
     }
@@ -130,7 +129,7 @@ public class ScheduleService
      */
     public void delete( String uuid )
     {
-        validateUuid( uuid );
+        AdminInput.requireUuid( uuid );
         String   cmd = "calendardeleteentry/" + uuid;
         JsonNode ll  = adminClient.sendAndAwait( cmd, DEFAULT_TIMEOUT );
         requireOk( ll, cmd );
@@ -212,20 +211,6 @@ public class ScheduleService
         {
             throw new IllegalArgumentException( "Schedule name too long (>100 chars)" );
         }
-    }
-
-    /** UUID format check — Loxone UUIDs are 36 chars
-     *  {@code xxxxxxxx-xxxx-xxxx-xxxxxxxxxxxxxxxx}, not strict
-     *  RFC 4122 (the last group is 16 hex chars, not 12). */
-    private static void validateUuid( String uuid )
-    {
-        if ( uuid == null || uuid.length() < 30 || uuid.length() > 50 )
-        {
-            throw new IllegalArgumentException( "UUID looks malformed: " + uuid );
-        }
-        // We don't enforce the exact hex/dash pattern here — Loxone has
-        // shipped variants over the years (some leading zeros stripped).
-        // The Miniserver will reject malformed inputs with Code=400.
     }
 
     /** Sanity-check the calModeAttr — non-empty + no embedded {@code /}

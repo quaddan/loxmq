@@ -9,6 +9,420 @@ and this project adheres to [Semantic Versioning 2.0](https://semver.org/spec/v2
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-11-29
+
+> **Upgrading an existing service installation: install the new service file too.**
+> Replacing the program is not enough. The service file of the earlier
+> versions lets systemd give up after three failed starts: after a power cut,
+> if the Miniserver or the broker takes more than about two minutes to come
+> back, loxmq stays stopped until someone restarts it by hand. The new file
+> keeps trying.
+>
+> ```bash
+> sudo cp loxmq-native.service /etc/systemd/system/
+> sudo systemctl daemon-reload
+> sudo systemctl restart loxmq-native.service
+> grep StartLimit /etc/systemd/system/loxmq-native.service
+> # must show: StartLimitIntervalSec = 0
+> ```
+>
+> Both service files come with the release. Use `loxmq-jvm.service` for the
+> Java version. Docker installations are not concerned.
+
+### New
+
+- **Light and dark theme.** A ☀️ / 🌙 button next to the language selector, on
+  every page. Your choice is remembered by your browser. Buttons keep their
+  colours in both themes.
+- **Default theme setting.** `loxone.management.default-theme`
+  (`LOXONE_MANAGEMENT_DEFAULT_THEME`): `auto` (follow the browser — the
+  default), `light` or `dark`. It applies to browsers that have not chosen a
+  theme yet; a personal choice always wins.
+- **The automatic firmware check can be switched off.**
+  `loxone.miniserver.firmware-check.automatic`
+  (`LOXONE_MINISERVER_FIRMWARE_CHECK_AUTOMATIC`, default `true`). With
+  `false`, loxmq only asks Loxone's update server when you press the button
+  on the dashboard; nothing else leaves your network.
+- **Every message is checked against what the Miniserver announces.** Before
+  each message the Miniserver says what it is and how large it will be. loxmq
+  now compares, before it does anything with the message: a table of states
+  of another size, or one that was not announced, is not decoded — nothing
+  from it is published; a text answer of another size, or one that was not
+  announced, is not processed (during the login the attempt fails and loxmq
+  tries again). Both are counted (`binding_miniserver_header_checks_total`,
+  `binding_miniserver_header_mismatches_total`, see RUNBOOK 3.12). Until now
+  the announced size was read and never used. New setting
+  `loxone.miniserver.header-check`: `enforce` by default; `observe` handles
+  the messages as before and only counts.
+- **A message can no longer grow without limit in memory.** A message arrives
+  in pieces that loxmq puts together. It now stops at the size announced for
+  the message, and in any case at a ceiling (new setting
+  `loxone.miniserver.connection.ws.max-message-bytes`, 16 MiB by default): a
+  message that goes past is dropped, counted and logged, and the connection
+  goes on (during the login, that attempt fails and loxmq tries again).
+- **The access token is cancelled when it will not be used again.** When
+  loxmq stops, and when you press **Disconnect**, it now asks the Miniserver to
+  cancel its token before it closes the connection — until now the token
+  stayed valid on the Miniserver for weeks after loxmq had forgotten it. The
+  wait for the Miniserver's answer is short (two seconds at most) and the
+  connection is closed whatever the answer. **Force reconnect** keeps the
+  token: it logs in again at once. New setting
+  `loxone.miniserver.security.token.kill-on-close` (default `true`); `false`
+  leaves the token to expire on its own.
+- **Logins that need a person are recognised (Miniserver 17.2 and 17.3).**
+  Since these versions a Miniserver can ask a user for a login code that it
+  sends by e-mail (Multi-Factor Authentication), or make it set a new password
+  before its next login. loxmq runs unattended and can do neither. It now
+  recognises both answers, says which one it got (dashboard, log) and stops
+  trying until you press **Connect**. Until now it tried again every few
+  minutes for ever — and when a login code is asked for, each attempt can make
+  the Miniserver send one more e-mail. Give loxmq a user account of its own,
+  without Multi-Factor Authentication (FAQ, RUNBOOK 3.1).
+- **The connection to the Miniserver has its own MQTT topic.**
+  `…/miniserver_status` (retained) tells whether loxmq is connected to the
+  Miniserver: `{"connected": true, "since": "…"}`, or `"connected": false`
+  with a `reason`. Published at each change, at each connection to the
+  broker, and when loxmq stops. Until now nothing on MQTT said that the
+  Miniserver was lost — `status` only tells whether loxmq is connected to the
+  broker. The FAQ shows how to make one Home Assistant sensor of the two, to
+  raise an alert.
+- **Everything that is dropped is counted** (`/q/metrics`, see RUNBOOK):
+  - `binding_mqtt_inbound_dropped_messages_total` has two new reasons:
+    `not_running` (commands that arrived while the Miniserver connection was
+    not ready) and `send_failed` (the connection was lost at that very
+    moment). Every MQTT command that does not reach the Miniserver is now
+    counted there, with its reason.
+  - `binding_mqtt_outbound_dropped_messages_total{reason=…}`: messages loxmq
+    could not publish, because the broker was away (`not_connected`) or did
+    not take them (`failed`).
+  - `binding_miniserver_decoding_failures_total`: messages of the Miniserver
+    that could not be read and were skipped.
+
+### Changed
+
+- **A Miniserver that is switched off is noticed in about 10 seconds** (it
+  took three to four minutes). A power cut, a pulled cable or a frozen
+  Miniserver close nothing: the connection just goes silent. During those
+  minutes the session looked established and the commands received over MQTT
+  were written into the void. loxmq now watches the line itself: after 3 s
+  without receiving anything it sends a WebSocket Ping — the Miniserver
+  answers at once when it is there — and after 10 s of silence it ends the
+  connection with close code `1006` and starts reconnecting. Two new
+  settings, `loxone.miniserver.connection.ws.ping-after-silence` (`PT3S`) and
+  `…ws.lost-after-silence` (`PT10S`; `PT0S` switches the watch off).
+- **The keepalive only tells the Miniserver that loxmq is there.** It no
+  longer decides whether the connection is alive, and
+  `loxone.miniserver.connection.ws.keepalive-max-missed` is no longer used
+  (still accepted, so that an installation that sets it keeps starting).
+- **Reconnection after a long Miniserver outage.** The pause between two
+  attempts no longer grows up to 2 hours: it stops at about 30 seconds
+  (`loxone.miniserver.reconnect.max-delay`, default `PT30S`, was `PT2H`). Once
+  the Miniserver is back, loxmq is too in less than a minute.
+- **New setting `loxone.miniserver.reconnect.long-pause`** (default `PT2H`):
+  the wait applied when the Miniserver itself asks to stay away — login blocked
+  after too many failed attempts, no free connection slot. This wait used to be
+  `max-delay`; if you had changed `max-delay` for that purpose, set
+  `long-pause` instead.
+- **Firmware update announced by the Miniserver** (close code `4007`). loxmq
+  now retries after 30 seconds, then every 15 seconds, like after a restart —
+  instead of waiting 2 hours.
+- **New setting `loxone.miniserver.connection.ws.handshake-timeout`** (default
+  `PT30S`): the longest time one connection attempt may take.
+- **`POST /api/v1/disconnect` and `POST /api/v1/token/kill`** answer with one
+  more field, `tokenCancelled`: `true` when the Miniserver confirmed that the
+  token is cancelled. The disconnect also says in words how the cancellation
+  ended (`token`), and the text of `message` after a kill is new. The fields
+  that existed keep their names.
+- **A manual connect or disconnect** makes the pauses start from the beginning
+  again.
+- **A refused login no longer stops loxmq.** With a wrong user name or
+  password, loxmq tries three times and then waits for the long pause
+  (2 hours by default) — trying for ever makes the Miniserver block the
+  address. A disabled user is not tried again at all. In both cases loxmq
+  stays up, the dashboard and the log say why
+  (`The Miniserver refused the login`), and a manual connect tries again at
+  once. Before, with `loxone.boot.halt-on-failure=true`, loxmq exited and the
+  service manager restarted it in a loop.
+- **Commands that can never be valid are refused**, the same way over MQTT and
+  over the REST API: a part missing (`uuid`, `command`…), a control character
+  in the address of the control, a NUL character in the value. Over MQTT the
+  command is dropped as `DROP-MALFORMED` and `commands.log` gives the reason;
+  the REST API answers 400. *An empty `command`, and an API SET without a
+  `value`, used to be sent to the Miniserver.*
+- **Identifiers in the users, groups and schedules API** must have the form of
+  a Loxone identifier (hexadecimal digits and hyphens). Anything else is
+  refused with 400 before any request is sent to the Miniserver.
+- **A space in a name** (schedule entry, NFC tag, user, group) is sent to the
+  Miniserver as `%20`, the form Loxone's documentation uses, and no longer as
+  `+`.
+- **Service files: no minimum systemd version any more.** The line
+  `RestartMode=direct` is gone from both unit files: it changed nothing for a
+  standard installation and made an older systemd log a warning. The automatic
+  restart (every 45 seconds, without limit) does not depend on it, and
+  `service/README.md` no longer asks for a systemd version.
+
+### Fixed
+
+Reliability of the connections:
+
+- **A connection attempt could hang for ever.** When the Miniserver accepted
+  the connection and then stopped answering, loxmq waited indefinitely and
+  refused every new attempt. An attempt is now abandoned after 30 seconds and
+  tried again.
+- **Reconnection waited for the Miniserver's confirmation.** When a connection
+  attempt failed during its login steps, the next attempt was only planned once
+  the Miniserver had confirmed the closing of the connection. It is now planned
+  at once.
+- **A disconnect asked by the operator could be undone** in rare timings (a
+  connection still being opened, a confirmation arriving late). A disconnect
+  now always wins: nothing reconnects until you ask for it.
+- **A connection could stay open after a disconnect.** When the Miniserver no
+  longer answered at the moment loxmq closed its connection (Disconnect,
+  Force reconnect, Kill token or a stop, on a Miniserver that was stuck or
+  had just vanished), the connection stayed open on loxmq's side with nothing
+  left to end it. loxmq now gives the Miniserver one second to answer and
+  drops the connection in every case.
+- **Keepalive sent at the wrong moment.** After a lost connection the keepalive
+  timer kept running and could send its message in the middle of the
+  reconnection, which could make that attempt fail. It now stops with the
+  connection.
+- **A lost connection counted twice** (for example a network error followed by
+  a close) made the pauses grow twice as fast. Each loss now counts once.
+- **Clean stop.** loxmq now closes its connection to the Miniserver properly
+  when it stops.
+- **"Kill token" did not know whether it had worked.** It sent the request,
+  waited half a second and closed the connection without looking at what the
+  Miniserver did. It now waits for the Miniserver's reaction — it closes the
+  connection once the token is cancelled — and reports whether the
+  cancellation was confirmed.
+- **Encryption key.** The key used to encrypt commands is now generated again
+  at each connection, instead of once per run.
+- **Slow reconnection after a Miniserver restart or firmware update.** The
+  retry rhythm meant for that case was never applied, so the pauses between
+  attempts kept growing and loxmq could come back many minutes late.
+- **Daily token renewal.** While the access token was being renewed, state
+  changes and commands could be lost, and the Miniserver's answer could end up
+  on the `command_response` topic. States and commands now keep flowing during
+  the renewal, and answers about tokens are never sent to MQTT.
+- **One unreadable message could cut the connection** to the Miniserver, and
+  cause a reconnection loop. Such a message is now skipped.
+- **A command received while loxmq was stopping** was recorded as dropped
+  because of a full queue (`DROP-QUEUE-FULL`, with a warning about a flood of
+  commands). It is now recorded as `DROP-NOT-RUNNING`, without the warning.
+- **Broker unreachable at the very first connection.** With
+  `loxone.boot.halt-on-failure=false`, loxmq could end up connected to the
+  broker but publishing nothing, until restarted. It now connects fully by
+  itself as soon as the broker answers.
+- **After a broker outage**, states that had changed in the meantime were not
+  sent. The last known value of every state is now published again when the
+  broker is back. States are also always published in the order received.
+- **Several daytimers or weather sources in one message** — only the first one
+  was published. All of them are now.
+- **Start of a session held back by two checks.** The SD-card test and the
+  firmware check ran in the middle of the start of a session. Without internet
+  access, the firmware check could delay the keepalive, the reading of the
+  structure file and the first publications by up to 10 seconds. Both checks
+  now run aside.
+- **The keepalive could stop for good** after one unexpected error: the
+  Miniserver then closed the connection after five minutes without a word
+  from loxmq. Each round now stands alone.
+- **Java version: `Error injecting LoxoneConfig` in the log.** Work started
+  from a message of the Miniserver could fail with this error, on some
+  start-ups, and the step concerned was then skipped. The native program was
+  not affected.
+- **MQTT settings that cannot be used** — for example a user name left at
+  `CHANGE_ME`. The web pages answered with an error. They now work, and the
+  dashboard and the log say what is wrong with the settings.
+- **A profile name loxmq does not know** (a typo in `QUARKUS_PROFILE`, a
+  comment left after the value) went unnoticed: the Java version started
+  without the settings of `staging` or `prod`, and said nothing. A warning now
+  names the profile and the ones loxmq knows. (The native program keeps the
+  settings of the profile it was built with, whatever name it is given.)
+- **Service not restarting after a power cut.** If the Miniserver or the broker
+  took more than about two minutes to come back, systemd gave up and loxmq
+  stayed stopped. It now keeps retrying every 45 seconds. *An existing
+  installation needs the new service file for this: see the note at the top
+  of this version.*
+
+Security:
+
+- **A password or an access code could end up in the log.** When a change of
+  password or of access code made on the Users page failed (Miniserver not
+  reachable, request refused), the log line and the error message held the
+  whole address of the request: the new access code, or a value derived from
+  the new password that is enough to log in as that user, together with what
+  authenticates the request. Only the name of the command and the identifiers
+  are written now. *If such a change ever failed on your installation, look
+  for it in the log directory —*
+  `grep -lE 'updateuser(pwdh|visupwdh|accesscode)/[^/ ]+/[^… ]' *.log*`
+  *— delete the files it names and change the codes concerned.*
+- **One entry per line in `audit.log` and `commands.log`.** A name or a command
+  holding a line break could add what looked like another entry. Such
+  characters are now written as visible escapes (`\n`).
+- **A text of the Miniserver written whole to the log.** An answer to a
+  command that is not JSON went to `warn.log` as received — on as many lines
+  as it held, whatever its size. The log now gets its beginning, on one line.
+- **Schedules page.** The names of the operating modes were written into the
+  page without the protection the States and Commands pages have: a name
+  holding `</script>` would have broken the page. The three pages now share
+  one, stricter protection.
+
+Web interface:
+
+- **Changing the password of a user whose name holds a space** failed before
+  the request left loxmq.
+- **Schedules: the hint shown when the Miniserver refuses an entry** ("check
+  the calendar mode and its attributes") was never displayed.
+- **System page, *set date and time*.** The request could not even be built,
+  because its value holds a space. It is now sent, and the value must have the
+  announced form (`YYYY-MM-DD HH:MM:SS`). More generally, the value given to a
+  command of that page is checked before it is used.
+- **States page twice as heavy as needed.** The list of rooms, categories and
+  controls was written twice into the page.
+- **Logs page: the highlight of a search** went wrong on lines holding `<`,
+  `>` or `&`.
+- **Logs page: reading the end of a log.** To show the last lines of a file
+  of up to 10 MB, loxmq loaded the whole file — every time, in a program that
+  is given little memory in its Java version. The end is now read without
+  loading the file, and one answer holds at most 5 000 lines and 8 MB. Two
+  defects went with it: a file over 10 MB was shown with one line fewer than
+  asked, and a log cut in the middle of a character (after a crash) made the
+  page answer "read failed".
+- **`GET /api/v1/state`** read the whole structure file of the Miniserver to
+  say whether one was in the cache. It now only looks whether the file is
+  there.
+- **Messages ending with "null"** (`WS connect failed: null`…) now name the
+  kind of failure.
+- **Texts left in English.** About a hundred texts stayed in English whatever
+  the language chosen, most of them on the Users page: the confirmations
+  before disabling or deleting a user or a group, the status messages, the
+  labels of the detail view and of the edit form. They now follow the
+  language, in French, English and German. The detail view also shows the
+  names you gave to the custom fields in Loxone Config, like the edit form.
+- **The dashboard depended on the internet.** Its buttons relied on a script
+  that your browser fetched from a public server; without internet access they
+  did not work. The dashboard no longer loads anything from outside loxmq —
+  like the other pages.
+- **A failed action on the dashboard.** Its reason is now shown in the
+  panel at the bottom of the page and stays there; the page is only
+  reloaded after a success.
+- **That panel was titled "Metrics".** It shows the answer of the last
+  button, not metrics, and stays empty until one is pressed. It is now
+  titled *Answer of the last action*.
+
+Build and development:
+
+- **Building the native program took twice as long as needed** — the build step
+  ran twice. It now runs once.
+- **Slow start in development mode** — an unused monitoring container was
+  started with every `quarkus:dev`. It is now off by default.
+- **A test failed on a developer machine that had a `.env` file.** The quick
+  tests no longer depend on it.
+- **Misleading message in development mode** — after a failed start loxmq
+  announced that it had stopped, while it kept running. The message now says
+  what really happens.
+
+### Documentation
+
+- Most documents were rewritten to be shorter and practical; INSTALL,
+  CONFIGURATION and the Docker guides were corrected and keep their layout.
+  The documents no longer quote the versions of the tools and libraries —
+  `pom.xml` is the reference for those.
+- Corrections:
+  - **Kill token** closes the connection and does not reconnect by itself; you
+    have to connect again (FAQ, RUNBOOK).
+  - Users and groups can be fully managed from the web interface, not only
+    viewed (ADMIN).
+  - The two `loxone.transport.reconnection.out-of-service.*` settings currently
+    have no effect (CONFIGURATION).
+  - The README no longer links to a file that is not published.
+  - The keepalive setting is `loxone.miniserver.connection.ws.keepalive-max-missed`;
+    INSTALL and RUNBOOK gave a wrong name.
+- RUNBOOK: explains the "Dropping command … not RUNNING" lines seen at
+  start-up — they are expected.
+- RUNBOOK: the section "session not RUNNING" was rewritten — how to find the
+  step that fails, what each state means, and how loxmq reconnects by itself.
+- RUNBOOK was then checked line by line against the program and corrected:
+  - its commands use the HTTPS address (in the `staging` and `prod` profiles
+    the other port only redirects);
+  - the counter names are the ones loxmq really exposes;
+  - the section on missing rights says which Loxone right each page needs;
+  - also corrected: the location of the structure file cache, the owner of
+    the certificate files, the value of the session-state counter.
+- `service/README.md` no longer refers to files that are not published, and
+  its post-install check no longer starts the program.
+- **Quick install without a certificate** (INSTALL). The steps promised a
+  start with no certificate at all; in fact loxmq stops at start-up when the
+  two certificate files are missing, even for plain HTTP. The steps now show
+  how to create a self-signed pair in one command, and the FAQ explains the
+  message "cannot read the key/certificate files".
+- **Comments in the settings file.** Two examples put a comment after a value
+  (`QUARKUS_PROFILE=prod   # or staging`). Read by systemd, the comment becomes
+  part of the value. The examples now put every comment on its own line
+  (INSTALL, `service/README.md`).
+- CONFIGURATION: the certificate files are set by
+  `quarkus.tls.server.key-store.pem.*` (the document named a setting that does
+  not exist), and `loxone.miniserver.auto-connect` was missing.
+- INSTALL: the `staging` and `prod` profiles do not write their logs in JSON.
+- **Profiles and the native program.** `QUARKUS_PROFILE` chooses the profile
+  of the Java version only. A native program keeps the settings of the profile
+  it was built with — `prod` for the published one — whatever it is given at
+  start, and says so in a warning. INSTALL, CONFIGURATION, RUNBOOK,
+  `service/README.md` and `.env.example` now say it.
+- **README**: it presents the project again the way it did before — what
+  loxmq is built for, and why — without the technical details, and puts the
+  native program first.
+- **New screenshots** in the README: the seven pages as they are now, in the
+  light theme. Hosts, identifiers and names in them are made up.
+- **What happens when a connection is lost** is now complete: how fast a
+  broker that vanishes is noticed, when the broker declares loxmq gone, what
+  the states on the broker are worth during a Miniserver outage, the close
+  codes `4004` / `4005`, and how to count loxmq's connections on its machine
+  (FAQ, RUNBOOK, ARCHITECTURE, CONFIGURATION).
+- **Start-up time of the native program**: "less than a second", as measured
+  on a running installation, instead of "about 50 ms" (INSTALL, NATIVE,
+  `service/README.md`).
+
+### Maintenance
+
+- Build tools updated.
+- The protocol code was checked against the documents Loxone published on
+  27 November 2026 (Config 17.3).
+- The weekly native test run now really tests the native program. Until now
+  `./mvnw verify -Pnative,integration` built the native program and then
+  skipped the integration tests without saying so; `-DskipITs=false` is no
+  longer needed.
+- The test that starts the packaged Java version under the `staging` and
+  `prod` profiles is skipped in a native build, which packages no Java
+  version.
+- The tests no longer contact the internet (each run used to ask Loxone's
+  update server several times).
+- The integration tests now fail when the program writes an unexpected error
+  to `error.log`.
+- New checks read the sources and fail the build when a rule is forgotten:
+  how threads are created, how the message of an error is written, the
+  translations (same texts in French, English and German, every text a page
+  asks for exists, no text left that no page shows), the scripts of the pages.
+- Translations that no page showed any more were removed (94 texts in each
+  language).
+- Three large source files were split, without any change in what the
+  program does: sending commands to the Miniserver has its own class, the
+  management REST API is five classes instead of one (same addresses), and
+  the script of the Users page is a file of its own (`/js/users.js`).
+- A new test lists every address of the REST API and fails when one
+  disappears, is renamed or appears unnoticed.
+- New tests for what had none: the System page and its list of commands
+  against the packaged program (the native one too), the SD-card self-test,
+  and seven management addresses that no test called.
+- The style sheets are loaded like the scripts, with an address that changes
+  at each build (two of them carried a number to raise by hand).
+- The build no longer prints fourteen warnings about the class files of a
+  library at each compilation; they hid the warnings about loxmq's own code.
+- Removed code that nothing called any more (an MQTT reconnection planner for
+  Miniserver restarts). The two settings
+  `loxone.transport.reconnection.out-of-service.*` still exist and still have
+  no effect.
+
 ## [1.2.1] - 2026-11-27
 
 ### Fixed
@@ -311,7 +725,9 @@ and this project adheres to [Semantic Versioning 2.0](https://semver.org/spec/v2
 - `README.md` — Docker Pulls badge; the Docker section points at Docker
   Hub. `INSTALL.md` §8 — same registry switch and measured sizes.
 
-[Unreleased]: https://github.com/quaddan/loxmq/compare/v1.2.0...HEAD
+[Unreleased]: https://github.com/quaddan/loxmq/compare/v1.3.0...HEAD
+[1.3.0]: https://github.com/quaddan/loxmq/compare/v1.2.1...v1.3.0
+[1.2.1]: https://github.com/quaddan/loxmq/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/quaddan/loxmq/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/quaddan/loxmq/compare/v1.0.2...v1.1.0
 [1.0.2]: https://github.com/quaddan/loxmq/compare/v1.0.1...v1.0.2

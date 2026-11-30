@@ -5,6 +5,7 @@
 
 package com.quaddan.iot.loxmq.miniserver.session;
 
+import com.quaddan.iot.loxmq.config.LoxoneConfig;
 import io.quarkus.test.junit.QuarkusTest;
 import io.quarkus.test.junit.QuarkusTestProfile;
 import io.quarkus.test.junit.TestProfile;
@@ -42,6 +43,9 @@ class ReconnectSchedulerTest
     @Inject
     ReconnectScheduler scheduler;
 
+    @Inject
+    LoxoneConfig config;
+
     public static class ShortBackoffProfile implements QuarkusTestProfile
     {
         @Override
@@ -55,6 +59,7 @@ class ReconnectSchedulerTest
                     "loxone.miniserver.reconnect.enable", "true",
                     "loxone.miniserver.reconnect.initial-delay", "PT0.1S",
                     "loxone.miniserver.reconnect.max-delay", "PT1S",
+                    "loxone.miniserver.reconnect.long-pause", "PT3S",
                     "loxone.miniserver.reconnect.multiplier", "2.0",
                     "loxone.miniserver.reconnect.jitter-factor", "0"
                          );
@@ -98,13 +103,16 @@ class ReconnectSchedulerTest
     }
 
     @Test
-    @DisplayName( "LONG_PAUSE policy jumps straight to maxDelay regardless of attempt count" )
+    @DisplayName( "LONG_PAUSE policy waits long-pause (3 s here) regardless of attempt count — not the backoff ceiling" )
     void longPauseIgnoresAttempts()
     {
+        // max-delay is 1 s in this profile, long-pause 3 s: the two settings
+        // are independent, so lowering the backoff ceiling does not shorten
+        // the wait asked by the Miniserver.
         assertThat( scheduler.computeDelay( LoxoneCloseCode.ReconnectPolicy.LONG_PAUSE, 1 ).toMillis() )
-                .isEqualTo( 1000L );
+                .isEqualTo( 3000L );
         assertThat( scheduler.computeDelay( LoxoneCloseCode.ReconnectPolicy.LONG_PAUSE, 99 ).toMillis() )
-                .isEqualTo( 1000L );
+                .isEqualTo( 3000L );
     }
 
     @Test
@@ -212,5 +220,111 @@ class ReconnectSchedulerTest
         // The 2nd should fire; the 1st should NOT.
         assertThat( second.await( 2, TimeUnit.SECONDS ) ).isTrue();
         assertThat( first.getCount() ).isEqualTo( 1L );
+    }
+
+    // ==========================================================================
+    //  Re-planning + concurrency
+    // ==========================================================================
+
+    @Test
+    @DisplayName( "replan(): same disconnection, other policy ⇒ the pending attempt is replaced, NOT counted again" )
+    void replanDoesNotCountANewAttempt() throws InterruptedException
+    {
+        CountDownLatch first  = new CountDownLatch( 1 );
+        CountDownLatch second = new CountDownLatch( 1 );
+
+        scheduler.scheduleReconnect( first::countDown, LoxoneCloseCode.ReconnectPolicy.NORMAL );
+        assertThat( scheduler.attemptCount() ).isEqualTo( 1 );
+
+        Duration delay = scheduler.replan( second::countDown, LoxoneCloseCode.ReconnectPolicy.LONG_PAUSE );
+
+        assertThat( scheduler.attemptCount() ).as( "still the same attempt" ).isEqualTo( 1 );
+        assertThat( delay.toMillis() ).isEqualTo( 3000L );
+        assertThat( scheduler.lastPlannedPolicy() ).isEqualTo( LoxoneCloseCode.ReconnectPolicy.LONG_PAUSE );
+        assertThat( scheduler.isReconnectPending() ).isTrue();
+        // The attempt planned first (100 ms) was cancelled by the re-plan.
+        assertThat( first.await( 400, TimeUnit.MILLISECONDS ) ).isFalse();
+        assertThat( second.getCount() ).isEqualTo( 1L );
+    }
+
+    @Test
+    @DisplayName( "replan() with DO_NOT_RECONNECT ⇒ the pending attempt is dropped and nothing fires" )
+    void replanToDoNotReconnect() throws InterruptedException
+    {
+        CountDownLatch fired = new CountDownLatch( 1 );
+        scheduler.scheduleReconnect( fired::countDown, LoxoneCloseCode.ReconnectPolicy.NORMAL );
+
+        Duration delay = scheduler.replan( fired::countDown, LoxoneCloseCode.ReconnectPolicy.DO_NOT_RECONNECT );
+
+        assertThat( delay ).isEqualTo( Duration.ZERO );
+        assertThat( scheduler.isReconnectPending() ).isFalse();
+        assertThat( scheduler.attemptCount() ).isZero();
+        assertThat( fired.await( 400, TimeUnit.MILLISECONDS ) ).isFalse();
+    }
+
+    @Test
+    @DisplayName( "many threads reporting the same loss at once ⇒ exactly ONE timer is left (no orphan)" )
+    void concurrentSchedules_leaveASingleTimer() throws Exception
+    {
+        int threads = 8;
+
+        // Repeated many times to give an unsynchronised "cancel, count, plan,
+        // remember" every chance to interleave and leave a second timer
+        // behind — a timer nothing references any more, hence never cancelled.
+        for ( int round = 0; round < 300; round++ )
+        {
+            CountDownLatch start = new CountDownLatch( 1 );
+            CountDownLatch done  = new CountDownLatch( threads );
+            for ( int i = 0; i < threads; i++ )
+            {
+                Thread t = new Thread( () ->
+                {
+                    try
+                    {
+                        start.await();
+                        scheduler.scheduleReconnect( () ->
+                                                     { /* no-op */ },
+                                                     LoxoneCloseCode.ReconnectPolicy.LONG_PAUSE );
+                    }
+                    catch ( InterruptedException e )
+                    {
+                        Thread.currentThread().interrupt();
+                    }
+                    finally
+                    {
+                        done.countDown();
+                    }
+                } );
+                t.setDaemon( true );
+                t.start();
+            }
+            start.countDown();
+            assertThat( done.await( 5, TimeUnit.SECONDS ) ).isTrue();
+
+            assertThat( scheduler.attemptCount() ).as( "round %d: every report is counted", round ).isEqualTo( threads );
+            assertThat( scheduler.liveTimers() ).as( "round %d: a single timer is left", round ).isEqualTo( 1 );
+
+            scheduler.notifySuccess();
+            assertThat( scheduler.liveTimers() ).as( "round %d: nothing left after the reset", round ).isZero();
+        }
+    }
+
+    @Test
+    @DisplayName( "scheduling after the scheduler was shut down ⇒ no exception, nothing planned" )
+    void scheduleAfterShutdown_isContained()
+    {
+        // A private instance: shutting the shared bean down would break the
+        // other tests of this class.
+        ReconnectScheduler stopped = new ReconnectScheduler();
+        stopped.config = config;
+        stopped.init();
+        stopped.shutdown();
+
+        Duration delay = stopped.scheduleReconnect( () ->
+                                                    { /* never runs */ },
+                                                    LoxoneCloseCode.ReconnectPolicy.NORMAL );
+
+        assertThat( delay ).isEqualTo( Duration.ZERO );
+        assertThat( stopped.isReconnectPending() ).isFalse();
     }
 }

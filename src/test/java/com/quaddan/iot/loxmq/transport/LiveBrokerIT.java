@@ -122,7 +122,7 @@ class LiveBrokerIT
                     .send();
 
             // Bring the binding's broker session up. The endpoint returns
-            // 200 with the connected payload from ManagementResource —
+            // 200 with the connected payload from TransportResource —
             // anything else means the test resource override didn't reach
             // the subprocess, OR the broker is unreachable, OR creds are
             // still being sent.

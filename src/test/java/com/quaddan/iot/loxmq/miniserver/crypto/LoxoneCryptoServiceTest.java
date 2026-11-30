@@ -288,7 +288,85 @@ class LoxoneCryptoServiceTest
         assertThat( first ).hasSize( 64 ).matches( "[0-9a-f]{64}" );
     }
 
+    // ---------- one key per connection ----------
+
+    @Test
+    @DisplayName( "renewSessionKey: what was encrypted for the previous connection no longer reads back; the new key works end to end" )
+    void renewSessionKey_changesTheKey()
+    {
+        String original  = "jdev/sps/io/somecontrol/ON";
+        String encrypted = crypto.encryptCommand( original );
+        assertThat( crypto.decryptControl( encrypted ) ).isEqualTo( original );
+
+        crypto.renewSessionKey();
+
+        // With another key the old ciphertext either fails to decrypt or
+        // yields something else — never the original command.
+        String readBack;
+        try
+        {
+            readBack = crypto.decryptControl( encrypted );
+        }
+        catch ( LoxoneCryptoException wrongKey )
+        {
+            readBack = null;
+        }
+        assertThat( readBack ).isNotEqualTo( original );
+
+        String again = crypto.encryptCommand( original );
+        assertThat( crypto.decryptControl( again ) ).isEqualTo( original );
+    }
+
+    @Test
+    @DisplayName( "renewSessionKey: the next keyexchange hands the Miniserver a different key and IV" )
+    void renewSessionKey_changesWhatKeyExchangeSends() throws Exception
+    {
+        KeyPairGenerator gen = KeyPairGenerator.getInstance( "RSA" );
+        gen.initialize( 2048 );
+        KeyPair pair = gen.generateKeyPair();
+        crypto.loadPublicKey( base64Of( pair.getPublic() ) );
+
+        String before         = unwrap( crypto.wrappedSessionKey(), pair );
+        String sameConnection = unwrap( crypto.wrappedSessionKey(), pair );
+        crypto.renewSessionKey();
+        String after = unwrap( crypto.wrappedSessionKey(), pair );
+
+        assertThat( sameConnection ).as( "stable for the whole connection" ).isEqualTo( before );
+        // hex(AES-256 key) : hex(16-byte IV)
+        assertThat( after ).matches( "[0-9a-f]{64}:[0-9a-f]{32}" );
+        assertThat( after ).isNotEqualTo( before );
+    }
+
+    @Test
+    @DisplayName( "renewSessionKey: the salt is renewed too — the first command of the new connection does not rotate it" )
+    void renewSessionKey_renewsTheSalt()
+    {
+        crypto.encryptCommand( "anything" );
+        String saltOfPreviousConnection = crypto.currentSaltForTest();
+        crypto.expireSaltForTest();      // …and that salt is overdue for rotation
+
+        crypto.renewSessionKey();
+
+        String saltOfNewConnection = crypto.currentSaltForTest();
+        assertThat( saltOfNewConnection ).isNotEqualTo( saltOfPreviousConnection );
+        // An overdue salt would turn the next command into a
+        // "nextSalt/<old>/<new>/…" one, referring to a salt the new connection
+        // has never seen. After a renewal the next command must not rotate.
+        crypto.encryptCommand( "first command of the new connection" );
+        assertThat( crypto.currentSaltForTest() ).isEqualTo( saltOfNewConnection );
+    }
+
     // ---------- helpers ----------
+
+    /** Reads {@code hex(key):hex(iv)} out of a keyexchange payload — what
+     *  the Miniserver does with its private key. */
+    private static String unwrap( String wrappedSessionKey, KeyPair pair ) throws Exception
+    {
+        javax.crypto.Cipher rsa = javax.crypto.Cipher.getInstance( "RSA/ECB/PKCS1Padding" );
+        rsa.init( javax.crypto.Cipher.DECRYPT_MODE, pair.getPrivate() );
+        return new String( rsa.doFinal( Base64.getDecoder().decode( wrappedSessionKey ) ),
+                           java.nio.charset.StandardCharsets.UTF_8 );
+    }
 
     private static java.security.PublicKey generateRsaPublicKey( int bits ) throws Exception
     {

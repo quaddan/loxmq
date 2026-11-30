@@ -36,8 +36,11 @@ import java.util.Optional;
  * Server-rendered HTML dashboard for the operator.
  * <p>
  * Mounted at {@code /} (root). One page, served by a Qute template
- * ({@code src/main/resources/templates/dashboard.html}). The page polls
- * {@code /api/v1/state} via HTMX to keep its panels live without full reloads.
+ * ({@code src/main/resources/templates/DashboardResource/dashboard.html}).
+ * Its panels are rendered by the server; the page reloads itself when the
+ * state stream ({@code /api/v1/state/stream}) reports a change or after an
+ * action button. The buttons post to {@code /api/v1/*} with plain
+ * {@code fetch}: the page loads no library and nothing from outside loxmq.
  *
  * <p>Compile-time-safe templates via {@link CheckedTemplate}: the template name
  * + parameters are validated by the Quarkus build, so renaming or removing a

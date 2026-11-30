@@ -28,14 +28,13 @@ import static org.assertj.core.api.Assertions.assertThat;
  *
  * <p>We don't go through REST-Assured here — the resource is thin enough
  * to drive directly via the CDI instance. That keeps the test focused
- * on path-handling logic (whitelist, tail size, reverse-scan) without
- * needing a live broker or miniserver session.
+ * on path-handling logic (whitelist, tail size) without needing a live
+ * broker or miniserver session. How the end of a file is read is covered
+ * by {@code LogTailTest}.
  *
  * <h3>Why a real on-disk dir</h3>
- * The reverse-scan branch only kicks in for files larger than 10 MB. We
- * exercise the small-file branch (most common in practice) on a few
- * fixture files we create in the configured {@code logs/} directory
- * before each test and clean up after. {@link
+ * The fixture files are created in the configured {@code logs/} directory
+ * before each test and cleaned up after. {@link
  * LogsResource#logDirectory}
  * resolves via {@code quarkus.log.file.path} — in the test profile that
  * lands under {@code target/test.log}'s parent (the build dir), so we
@@ -186,6 +185,37 @@ class LogsResourceTest
         String body = ( String ) resp.getEntity();
         assertThat( body.lines().toList() )
                 .containsExactly( "line-95", "line-96", "line-97", "line-98", "line-99" );
+    }
+
+    @Test
+    @DisplayName( "tail of a file with bytes that are not valid UTF-8 ⇒ 200, the rest of the file is shown" )
+    void tailOfADamagedFile() throws Exception
+    {
+        Path p = dir.resolve( "application.log" );
+        Files.write( p, new byte[]{ 'o', 'k', '\n', ( byte ) 0xFF, ( byte ) 0xFE, '\n', 'e', 'n', 'd', '\n' } );
+        created.add( p );
+
+        var resp = resource.tail( "application.log", 10 );
+
+        assertThat( resp.getStatus() ).isEqualTo( 200 );
+        assertThat( ( ( String ) resp.getEntity() ).lines().toList() ).hasSize( 3 ).contains( "ok", "end" );
+    }
+
+    @Test
+    @DisplayName( "the tail and the offset it announces are the same picture of the file" )
+    void tailStopsAtTheAnnouncedOffset() throws Exception
+    {
+        Path f    = writeFixture( "application.log", List.of( "l1", "l2", "l3", "" ) );
+        long size = Files.size( f );
+
+        var full = resource.tail( "application.log", 500, -1L );
+        assertThat( ( String ) full.getEntity() ).isEqualTo( "l1\nl2\nl3" );
+        assertThat( full.getHeaderString( "X-Log-Size" ) ).isEqualTo( String.valueOf( size ) );
+
+        // What is written afterwards comes with the next incremental read — once.
+        Files.writeString( f, "l4\n", java.nio.file.StandardOpenOption.APPEND );
+        var delta = resource.tail( "application.log", 500, size );
+        assertThat( ( String ) delta.getEntity() ).isEqualTo( "l4\n" );
     }
 
     @Test

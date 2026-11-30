@@ -36,9 +36,8 @@ import static org.assertj.core.api.Assertions.assertThat;
  * that {@code isConnected()} stays {@code true} throughout.
  *
  * <h3>Why this guard matters</h3>
- * A previous implementation also called
- * {@code MqttReconnectScheduler.triggerOutOfServiceReconnect()} which
- * disconnected MQTT for ~30 s on every miniserver reboot. The current
+ * A previous implementation also disconnected MQTT for ~30 s on every
+ * miniserver reboot (through a scheduler removed since). The current
  * test enforces the contract: a miniserver OOS leaves the broker
  * session untouched, and only a notification message is published.
  */

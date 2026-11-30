@@ -14,10 +14,13 @@ import com.quaddan.iot.loxmq.miniserver.message.DecodedMessages;
 import com.quaddan.iot.loxmq.miniserver.message.TextStatesEvent;
 import com.quaddan.iot.loxmq.miniserver.message.ValueStatesEvent;
 import com.quaddan.iot.loxmq.miniserver.message.WeatherStatesEvent;
+import com.quaddan.iot.loxmq.miniserver.session.SessionState;
+import com.quaddan.iot.loxmq.miniserver.session.SessionTracker;
 import io.quarkus.test.junit.QuarkusMock;
 import io.quarkus.test.junit.QuarkusTest;
 import jakarta.enterprise.event.Event;
 import jakarta.inject.Inject;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -63,6 +66,10 @@ class StatesPublisherSingleModeTest
     Event< DayTimerStatesEvent > dayTimerBus;
     @Inject
     Event< WeatherStatesEvent >  weatherBus;
+    @Inject
+    Event< MqttConnectedEvent >  mqttConnectedBus;
+    @Inject
+    SessionTracker               sessionTracker;
 
     private FakeMqttClient fake;
 
@@ -72,6 +79,14 @@ class StatesPublisherSingleModeTest
         fake = new FakeMqttClient();
         QuarkusMock.installMockForType( fake, HiveMqClient.class );
         fake.connect();
+    }
+
+    @AfterEach
+    void sessionDown()
+    {
+        // The republish tests put the Miniserver session in RUNNING; leave it
+        // down so they cannot influence the test classes that run afterwards.
+        sessionTracker.transition( SessionState.DISCONNECTED );
     }
 
     // ---------------------------------------------------------------------
@@ -196,8 +211,139 @@ class StatesPublisherSingleModeTest
     }
 
     // ---------------------------------------------------------------------
+    //  Broker outage — the last known states are published again
+    //
+    //  The Miniserver sends a state only when it changes. A change that
+    //  happens while the broker is away used to be lost: the value kept by
+    //  the broker stayed wrong until that state changed again.
+    // ---------------------------------------------------------------------
+
+    private void sessionRunning()
+    {
+        sessionTracker.transition( SessionState.CONNECTING );
+        sessionTracker.transition( SessionState.RUNNING );
+    }
+
+    private ValueStatesEvent oneValue( String uuid, double value )
+    {
+        return new ValueStatesEvent( new DecodedMessages.ValueStates(
+                new DecodedMessages.Header( "1.0", 0L, config.miniserver().app().id(), 2, 1 ),
+                List.of( new DecodedMessages.ValueState( uuid, value ) ) ) );
+    }
+
+    @Test
+    @DisplayName( "value changed while the broker was away ⇒ published when the broker is back" )
+    @Timeout( value = 10, unit = TimeUnit.SECONDS )
+    void valueChangedDuringBrokerOutage_isPublishedOnReconnect() throws Exception
+    {
+        sessionRunning();
+        String uuid  = "5eaf00d5-0001-0000-0000000000000001";
+        String topic = config.transport().topics().publish().valueStates().topic() + "/" + uuid;
+
+        // 1. Broker connected: the value is published.
+        valueBus.fireAsync( oneValue( uuid, 1.0 ) ).toCompletableFuture().get( 5, TimeUnit.SECONDS );
+        assertThat( text( fake.lastOn( topic ) ) ).isEqualTo( "1.0" );
+
+        // 2. Broker away: the change cannot be published.
+        fake.disconnect();
+        valueBus.fireAsync( oneValue( uuid, 2.0 ) ).toCompletableFuture().get( 5, TimeUnit.SECONDS );
+        assertThat( text( fake.lastOn( topic ) ) ).isEqualTo( "1.0" );
+
+        // 3. Broker back: the current value is published.
+        fake.connect();
+        mqttConnectedBus.fire( new MqttConnectedEvent() );
+        awaitPayloadOn( topic, "2.0" );
+        assertThat( text( fake.lastOn( topic ) ) ).isEqualTo( "2.0" );
+    }
+
+    @Test
+    @DisplayName( "text + daytimer changed while the broker was away ⇒ published when the broker is back" )
+    @Timeout( value = 10, unit = TimeUnit.SECONDS )
+    void textAndDayTimerChangedDuringBrokerOutage_arePublishedOnReconnect() throws Exception
+    {
+        sessionRunning();
+        String textUuid  = "5eaf00d5-0002-0000-0000000000000002";
+        String timerUuid = "5eaf00d5-0003-0000-0000000000000003";
+        String textTopic = config.transport().topics().publish().textStates().topic() + "/" + textUuid;
+        String timerTopic = config.transport().topics().publish().dayTimerStates().topic();
+
+        fake.disconnect();
+        textBus.fireAsync( new TextStatesEvent( new DecodedMessages.TextStates(
+                new DecodedMessages.Header( "1.0", 0L, config.miniserver().app().id(), 3, 1 ),
+                List.of( new DecodedMessages.TextState( textUuid, "Porte ouverte" ) ) ) ) )
+               .toCompletableFuture().get( 5, TimeUnit.SECONDS );
+        dayTimerBus.fireAsync( new DayTimerStatesEvent( new DecodedMessages.DayTimerStates(
+                new DecodedMessages.Header( "1.0", 0L, config.miniserver().app().id(), 4, 0 ),
+                timerUuid, 19.0, 0, List.of() ) ) )
+                   .toCompletableFuture().get( 5, TimeUnit.SECONDS );
+        assertThat( fake.lastOn( textTopic ) ).isNull();
+
+        fake.connect();
+        mqttConnectedBus.fire( new MqttConnectedEvent() );
+
+        awaitPayloadOn( textTopic, "Porte ouverte" );
+        assertThat( text( fake.lastOn( textTopic ) ) ).isEqualTo( "Porte ouverte" );
+        awaitPublishContaining( timerTopic, timerUuid );
+    }
+
+    @Test
+    @DisplayName( "broker back while the Miniserver session is down ⇒ nothing republished (the Miniserver resends everything on reconnect)" )
+    @Timeout( value = 10, unit = TimeUnit.SECONDS )
+    void brokerBackWhileSessionDown_republishesNothing() throws Exception
+    {
+        sessionRunning();
+        String uuid  = "5eaf00d5-0004-0000-0000000000000004";
+        String topic = config.transport().topics().publish().valueStates().topic() + "/" + uuid;
+        valueBus.fireAsync( oneValue( uuid, 7.0 ) ).toCompletableFuture().get( 5, TimeUnit.SECONDS );
+        assertThat( text( fake.lastOn( topic ) ) ).isEqualTo( "7.0" );
+
+        sessionTracker.transition( SessionState.DISCONNECTED );
+        fake.clear();
+        mqttConnectedBus.fire( new MqttConnectedEvent() );
+        Thread.sleep( 300 );
+
+        assertThat( fake.lastOn( topic ) ).isNull();
+    }
+
+    // ---------------------------------------------------------------------
     //  Helpers
     // ---------------------------------------------------------------------
+
+    private static String text( FakeMqttClient.Publish publish )
+    {
+        return publish == null ? null : new String( publish.payload(), StandardCharsets.UTF_8 );
+    }
+
+    /** Poll until the last publish on {@code topic} carries {@code expected}. */
+    private void awaitPayloadOn( String topic, String expected ) throws InterruptedException
+    {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos( 3 );
+        while ( System.nanoTime() < deadline )
+        {
+            if ( expected.equals( text( fake.lastOn( topic ) ) ) )
+            {
+                return;
+            }
+            Thread.sleep( 5 );
+        }
+    }
+
+    /** Poll until some publish on {@code topic} contains {@code fragment}, then assert it. */
+    private void awaitPublishContaining( String topic, String fragment ) throws InterruptedException
+    {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos( 3 );
+        while ( System.nanoTime() < deadline )
+        {
+            if ( fake.publishes().stream().anyMatch( p -> p.topic().equals( topic ) && text( p ).contains( fragment ) ) )
+            {
+                return;
+            }
+            Thread.sleep( 5 );
+        }
+        assertThat( fake.publishes().stream().filter( p -> p.topic().equals( topic ) ).map( StatesPublisherSingleModeTest::text ) )
+                .as( "a publish on %s containing %s", topic, fragment )
+                .anyMatch( body -> body.contains( fragment ) );
+    }
 
     /** Poll until the fake captures at least {@code n} publishes. */
     private void awaitPublishCount( int n ) throws InterruptedException

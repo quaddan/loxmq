@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en" data-i18n-page-title="states.pageTitle">
+<html lang="en" data-i18n-page-title="states.pageTitle" data-default-theme="{defaultTheme}">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -7,6 +7,9 @@
     <link rel="icon" type="image/svg+xml" href="/favicon.svg">
     <!-- i18n FR/EN/DE. -->
     <script src="/js/i18n.js?v={cacheBust}"></script>
+    <link rel="stylesheet" href="/css/theme.css?v={cacheBust}">
+    <script src="/js/theme.js?v={cacheBust}"></script>
+    <script src="/js/html.js?v={cacheBust}"></script>
     <style>
         :root {
             --bg: #0e1116;
@@ -71,8 +74,8 @@
             background: var(--bg-panel-hover);
         }
         header nav.tabs a.active {
-            color: var(--accent);
-            border-color: var(--accent);
+            color: var(--accent-ink);
+            border-color: var(--accent-ink);
         }
         /* i18n language combobox. */
         header .lang-switcher {
@@ -88,7 +91,7 @@
             padding: 0.35rem 0.5rem 0.35rem 1.9rem; font-family: inherit;
             font-size: 0.8rem; cursor: pointer;
         }
-        header .lang-switcher:hover { border-color: var(--accent); }
+        header .lang-switcher:hover { border-color: var(--accent-ink); }
         main {
             padding: 2rem;
             max-width: 1400px;
@@ -235,13 +238,13 @@
             text-align: center;
             border-top: 1px solid var(--border);
         }
-        a { color: var(--accent); }
+        a { color: var(--accent-ink); }
     </style>
     <!-- Shared responsive overrides — must load AFTER the inline <style> above
          so its mobile rules win by source order. See css/mobile.css. -->
-    <link rel="stylesheet" href="/css/mobile.css?v=8">
+    <link rel="stylesheet" href="/css/mobile.css?v={cacheBust}">
     <!-- Shared button hover/focus/press feedback — loaded last so it wins. -->
-    <link rel="stylesheet" href="/css/button-fx.css?v=1">
+    <link rel="stylesheet" href="/css/button-fx.css?v={cacheBust}">
 </head>
 <body>
     <header>
@@ -259,6 +262,7 @@
             <a href="/system"    data-i18n="nav.system">System</a>
         </nav>
         <!-- Language combobox. -->
+        <button id="theme-toggle" class="theme-toggle" type="button" data-i18n-attr="title:theme.toggle" aria-label="Theme">☀️</button>
         <select class="lang-switcher" data-i18n-switcher data-i18n-attr="title:lang.label">
             <option value="fr">Français</option>
             <option value="en">English</option>
@@ -377,10 +381,10 @@
     </footer>
 
     <!--
-      Topology pre-rendered server-side via Qute. The {topologyJson.raw}
-      injects the JSON without HTML escaping (the `</` → `<\/` substitution
-      has already been done on the Java side so a name containing `</script>`
-      doesn't break the browser context).
+      Topology pre-rendered server-side. The JSON is written without HTML
+      escaping; on the Java side every "<" was replaced by its JSON escape,
+      so a name holding "</script>" cannot end the script below.
+      (No template expression in this comment: it would be rendered too.)
 
       Schema: { "rooms": ["Living Room", ...], "categories": ["Temperature", ...],
                  "controls": [{"controlName":"Living Room Sensor","roomName":"Living Room","catName":"Temperature"}, ...] }
@@ -735,14 +739,6 @@
             //  re-evaluated by applyFilters(); only FUTURE
             //  non-matching rows are skipped.
             // -----------------------------------------------------------------
-            function escapeHtml(s) {
-                return String(s)
-                    .replace(/&/g, '&amp;')
-                    .replace(/</g, '&lt;')
-                    .replace(/>/g, '&gt;')
-                    .replace(/"/g, '&quot;');
-            }
-
             function handleLiveState(p) {
                 totalReceived++;
 
@@ -853,7 +849,7 @@
                     }
                 };
             } else {
-                counter.textContent = '⚠️ EventSource not supported by this browser';
+                counter.textContent = t('states.error.noEventSource');
             }
 
             // Close the SSE stream on navigation away. Without this, the browser

@@ -7,7 +7,7 @@
 
     <groupId>com.quaddan.iot</groupId>
     <artifactId>loxmq</artifactId>
-    <version>1.2.1</version>
+    <version>1.3.0</version>
     <packaging>quarkus</packaging>
 
     <name>LoxMQ</name>
@@ -46,12 +46,10 @@
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
 
-        <skipITs>true</skipITs>
-
         <!--
-         We target Java 25 LTS — Mandrel/GraalVM does NOT yet support Java 26
-         class files (bytecode v70). Setting the javac release flag to 25
-         produces v69 bytecode that Mandrel can analyse.
+         We target Java 25 LTS — Mandrel/GraalVM does NOT support class files
+         newer than v69 (JDK 26+, bytecode v70+). The javac release flag set to
+         25 produces v69 bytecode that Mandrel can analyse.
 
          IMPORTANT: for the native-image build path, the host JDK that runs
          Maven MUST also be Java 25. Quarkus Qute does build-time class
@@ -64,9 +62,8 @@
 
          Local native builds: export JAVA_HOME=/usr/lib/jvm/java-25-openjdk
          before invoking `mvn package -Pnative`. CI uses setup-java with
-         java-version: 25. Bump everything back to 26 once Mandrel ships a
-         Java 26-capable build (Mandrel tracks LTS — likely the Java 29 LTS
-         cycle or whichever is next). -->
+         java-version: 25. So the next bump target is the next LTS (JDK 29,
+         ~Sep 2027), once a matching Mandrel builder ships. -->
         <java.version>25</java.version>
         <maven.compiler.release>${java.version}</maven.compiler.release>
 
@@ -111,8 +108,8 @@
              pipeline (server bound but TCP connections got no response). Let the BOM win. -->
 
         <assertj-core.version>3.27.7</assertj-core.version>
-        <versions-maven-plugin.version>2.23.0</versions-maven-plugin.version>
-        <spotless-maven-plugin.version>3.10.4</spotless-maven-plugin.version>
+        <versions-maven-plugin.version>2.25.3</versions-maven-plugin.version>
+        <spotless-maven-plugin.version>3.12.0</spotless-maven-plugin.version>
         <!-- spotless.skip — left at `false` by default (the check runs in CI).
              Lets the operator bypass via `-Dspotless.skip=true` for rushed
              releases if the linter trips on whitespace. -->
@@ -373,15 +370,13 @@
                 <artifactId>quarkus-maven-plugin</artifactId>
                 <version>${quarkus.platform.version}</version>
                 <extensions>true</extensions>
-                <executions>
-                    <execution>
-                        <goals>
-                            <goal>build</goal>
-                            <goal>generate-code</goal>
-                            <goal>generate-code-tests</goal>
-                        </goals>
-                    </execution>
-                </executions>
+                <!-- No <executions> block on purpose. With <packaging>quarkus</packaging>
+                     + <extensions>true</extensions>, the Quarkus lifecycle already binds
+                     generate-code, generate-code-tests and build ONCE each (execution ids
+                     default-generate-code / default-generate-code-tests / default-build).
+                     Re-declaring those goals in an explicit <execution> (id "default")
+                     bound them a SECOND time, so `mvn package -Pnative` ran the native-image
+                     build TWICE. Do NOT add an <executions>/<goal>build</goal> block back. -->
             </plugin>
 
             <plugin>
@@ -396,6 +391,11 @@
                     <compilerArgs>
                         <arg>-Xlint:all</arg>
                         <arg>-Xlint:-processing</arg>
+                        <!-- "classfile": warnings about the class files of dependencies
+                             (a library compiled with OSGi annotations that are not on the
+                             class path: 14 lines at every compilation, nothing to act on
+                             here). They hid the warnings about this project's own code. -->
+                        <arg>-Xlint:-classfile</arg>
                     </compilerArgs>
                 </configuration>
             </plugin>
@@ -409,6 +409,19 @@
                     <systemPropertyVariables>
                         <java.util.logging.manager>org.jboss.logmanager.LogManager</java.util.logging.manager>
                         <maven.home>${maven.home}</maven.home>
+                        <!-- Keep the unit tests independent from a developer's own `.env`.
+                             Quarkus loads a `.env` found in the project folder, and its values
+                             win over src/test/resources/application.yaml. The four settings
+                             below are the ones that (a) `.env.example` invites to fill in under
+                             the very name of the setting and (b) the tests check — so without
+                             this, a developer who followed the README gets failing tests.
+                             A system property wins over `.env`; the values are simply those of
+                             the test application.yaml. A test profile that sets one of them
+                             still wins (it sets the same system property for its own run). -->
+                        <loxone.miniserver.app.id>00000000-0000-0000-0000-000000000001</loxone.miniserver.app.id>
+                        <loxone.miniserver.app.info>loxmq TEST</loxone.miniserver.app.info>
+                        <loxone.transport.security.credentials.user>ZmFrZV91c2Vy</loxone.transport.security.credentials.user>
+                        <loxone.transport.security.credentials.password>ZmFrZV9wYXNz</loxone.transport.security.credentials.password>
                     </systemPropertyVariables>
                 </configuration>
             </plugin>
@@ -465,13 +478,16 @@
                                      (same as src/test/resources/application.yml). The ITs never reach
                                      a real broker/miniserver login, so the values only need to be
                                      well-formed, not authentic.
+                                     `firmware-check.automatic=false`: the program under test must not
+                                     ask Loxone's update server on the internet each time an IT reaches
+                                     RUNNING — a test run stays on the machine it runs on.
                                      NB: the property path is loxone.miniserver.SECURITY.credentials.*
                                      (mirrors loxone.transport.security.credentials.*), NOT `.auth.*`.
                                      `LOXONE_MINISERVER_AUTH_USER` in application.yml is only the
                                      default-expansion env alias; a system property must use the exact
                                      @ConfigMapping path or SmallRye aborts startup with
                                      SRCFG00050 "does not map to any root". -->
-                                <quarkus.test.arg-line>-Dloxone.boot.auto-start=false -Dloxone.transport.security.credentials.enable=false -Dloxone.miniserver.security.credentials.user=ZmFrZV91c2Vy -Dloxone.miniserver.security.credentials.password=ZmFrZV9wYXNz</quarkus.test.arg-line>
+                                <quarkus.test.arg-line>-Dloxone.boot.auto-start=false -Dloxone.miniserver.firmware-check.automatic=false -Dloxone.transport.security.credentials.enable=false -Dloxone.miniserver.security.credentials.user=ZmFrZV91c2Vy -Dloxone.miniserver.security.credentials.password=ZmFrZV9wYXNz</quarkus.test.arg-line>
                             </systemPropertyVariables>
                         </configuration>
                     </execution>
@@ -582,9 +598,9 @@
     </build>
 
     <profiles>
-        <!-- Activate explicitly to run integration tests (IT*.java / *IT.java).
-             Designed for the real-broker / real-miniserver smoke; see ARCHITECTURE.md
-             §Tests for the topology.
+        <!-- Activate explicitly to run the integration tests (*IT.java) against the
+             packaged program. They contact nothing real: they bring a fake Miniserver
+             and start a broker in a container (see TESTS.md).
 
              Sets quarkus.profile=dev at BUILD time so the packaged jar has zero
              TLS config baked in (the TLS Registry is build-time-aware — even a
@@ -614,9 +630,13 @@
             <properties>
                 <quarkus.native.enabled>true</quarkus.native.enabled>
                 <quarkus.package.jar.enabled>false</quarkus.package.jar.enabled>
-                <!-- Native tests are slow (full native build + run). Skip them in the
-                     regular `mvn package -Pnative`; opt-in via -Pnative,integration. -->
-                <skipITs>true</skipITs>
+                <!-- Native tests are slow (full native build + run), so a plain
+                     `mvn verify -Pnative` does not run them: `skipITs` keeps its default
+                     (true). Opt in with `-Pnative,integration`.
+                     Do NOT set `skipITs` in this profile: it is declared after
+                     `integration`, so its value would win over that profile's `false`
+                     and `-Pnative,integration` would build the native program and then
+                     silently run no integration test against it. -->
             </properties>
         </profile>
     </profiles>

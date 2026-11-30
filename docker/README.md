@@ -1,13 +1,13 @@
 # Running loxmq with Docker
 
 This guide is for **users who just want to run loxmq** — you do **not** need
-Java, Maven or GraalVM. You pull a pre-built image from Docker Hub and run it
-with Docker Compose.
+any build tool. You pull a ready-made image from Docker Hub and run it with
+Docker Compose.
 
-> Building the image yourself (from source) is a separate, maintainer-oriented
-> path documented at the top of [`Dockerfile.dev`](Dockerfile.dev) and
-> [`../docker-compose.yml`](../docker-compose.yml). Most users want the
-> published image below.
+> To build the image yourself from the source code, use the Dockerfiles in this
+> folder ([`Dockerfile.jvm`](Dockerfile.jvm),
+> [`Dockerfile.debian`](Dockerfile.debian)); each one starts with its build
+> instructions. Most users want the published image below.
 
 ---
 
@@ -18,10 +18,10 @@ Images live on Docker Hub at
 
 | Tag                    | Contents                          | Architectures            | Use when                                            |
 |------------------------|-----------------------------------|--------------------------|-----------------------------------------------------|
-| `:native`              | GraalVM native binary (~175 MB)   | `linux/amd64` only       | x86-64 server / NAS — smallest, instant start       |
-| `:jvm`                 | Temurin 25 fast-jar (~360 MB)     | `linux/amd64`, `arm64`   | ARM hosts (Raspberry Pi, ARM NAS, Apple silicon)    |
+| `:native`              | native program (~175 MB)          | `linux/amd64` only       | x86-64 server / NAS — smallest, instant start       |
+| `:jvm`                 | Java version (~360 MB)            | `linux/amd64`, `arm64`   | ARM hosts (Raspberry Pi, ARM NAS, Apple silicon)    |
 | `:latest`              | same as `:jvm` (multi-arch)       | `linux/amd64`, `arm64`   | "just give me something that runs anywhere"         |
-| `:1.1.0-jvm` / `-native` | a specific release              | as above                 | pinning a version                                   |
+| `:<version>-jvm` / `-native` | a specific release          | as above                 | pinning a version                                   |
 
 > Multi-arch (`arm64`) manifests are produced by the release workflow
 > (`.github/workflows/release.yml`); an image pushed manually from a

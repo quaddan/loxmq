@@ -25,8 +25,8 @@ import org.jboss.logging.Logger;
  *
  * <h3>Topology + type</h3>
  * Receives the serialised {@link LoxApp3MetadataResolver.Topology} inline in a
- * {@code <script>} (same pattern + {@code </} escaping as
- * {@link LiveStatesResource}). Each control now carries its Loxone
+ * {@code <script>} (same pattern as {@link LiveStatesResource}, made safe
+ * by {@link PageJson}). Each control now carries its Loxone
  * {@code type} and command-target {@code uuid}, so the page can:
  * <ul>
  *   <li>populate the cascade dropdowns client-side,</li>
@@ -63,8 +63,8 @@ public class CommandsPageResource
     /**
      * {@code GET /commands} — renders the Commands page HTML. Serialises the
      * {@link LoxApp3MetadataResolver.CommandSurface} topology and control
-     * states to JSON (empty fallbacks on failure, {@code </} escaped) and
-     * passes both inline to the Qute template.
+     * states to JSON (empty fallbacks on failure, made safe for a script
+     * element by {@link PageJson}) and passes both inline to the Qute template.
      */
     @GET
     public TemplateInstance get()
@@ -83,9 +83,7 @@ public class CommandsPageResource
             topoJson   = "{\"rooms\":[],\"categories\":[],\"controls\":[]}";
             statesJson = "{}";
         }
-        // Escape `</` so a control name / UUID can't break out of the <script> context.
-        topoJson   = topoJson.replace( "</", "<\\/" );
-        statesJson = statesJson.replace( "</", "<\\/" );
-        return Templates.commands( topoJson, statesJson );
+        // A control name must not be able to end the <script> element it is written into.
+        return Templates.commands( PageJson.forScript( topoJson ), PageJson.forScript( statesJson ) );
     }
 }

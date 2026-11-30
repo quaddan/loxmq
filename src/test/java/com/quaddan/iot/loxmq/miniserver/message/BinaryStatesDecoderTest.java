@@ -26,6 +26,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 
 /**
  * Vector-based tests for {@link BinaryStatesDecoder}: assembles binary frames
@@ -138,12 +139,33 @@ class BinaryStatesDecoderTest
         public void clear() { events.clear(); }
     }
 
+    /**
+     * SYNCHRONOUS recorder for {@link MiniserverOutOfServiceEvent}. CDI keeps
+     * the two kinds of observers apart: {@code fireAsync} never reaches an
+     * {@code @Observes} method. The session orchestrator arms its
+     * out-of-service reconnect cadence from such a synchronous observer, so
+     * the decoder must fire the event synchronously too.
+     */
+    @ApplicationScoped
+    public static class OutOfServiceSyncRecorder
+    {
+        private final AtomicInteger count = new AtomicInteger();
+
+        public void on( @Observes MiniserverOutOfServiceEvent event ) { count.incrementAndGet(); }
+
+        public int count() { return count.get(); }
+
+        public void clear() { count.set( 0 ); }
+    }
+
     // ---------------------------------------------------------------------
     // Test wiring
     // ---------------------------------------------------------------------
 
     @Inject
     BinaryStatesDecoder decoder;
+    @Inject
+    MessageGate         gate;
     @Inject
     ValueRecorder       valueRecorder;
     @Inject
@@ -154,10 +176,15 @@ class BinaryStatesDecoderTest
     WeatherRecorder     weatherRecorder;
     @Inject
     FailureRecorder     failureRecorder;
+    @Inject
+    OutOfServiceSyncRecorder outOfServiceRecorder;
 
     @BeforeEach
     void resetAll()
     {
+        gate.enforce( true );
+        gate.reset();
+        outOfServiceRecorder.clear();
         valueRecorder.clear();
         textRecorder.clear();
         dayTimerRecorder.clear();
@@ -438,8 +465,468 @@ class BinaryStatesDecoderTest
     }
 
     // ---------------------------------------------------------------------
+    // Several events in ONE table — spec §Event-Tables: "One actual message
+    // can contain multiple events". True for all four table types.
+    // ---------------------------------------------------------------------
+
+    @Test
+    @DisplayName( "daytimer table with TWO daytimers ⇨ two DayTimerStatesEvent, in order" )
+    @Timeout( value = 5, unit = TimeUnit.SECONDS )
+    void dayTimerStates_twoDaytimersInOneTable_firesTwoEvents() throws Exception
+    {
+        int first  = 16 + 8 + 4 + 2 * 24;      // a daytimer with two entries
+        int second = 16 + 8 + 4;               // a daytimer with no entry (digital, "off")
+        primeHeader( MessageType.EVENT_TABLE_OF_DAYTIMER_STATES.getValue(), first + second );
+
+        ByteBuffer payload = ByteBuffer.allocate( first + second ).order( ByteOrder.LITTLE_ENDIAN );
+        writeUuid( payload, 0xAAAA0001, ( short ) 0, ( short ) 0, new byte[]{ 1, 2, 3, 4, 5, 6, 7, 8 } );
+        payload.putDouble( 18.0 );             // defaultValue
+        payload.putInt( 2 );                   // nrEntries
+        payload.putInt( 1 ).putInt( 0 ).putInt( 480 ).putInt( 0 ).putDouble( 20.0 );
+        payload.putInt( 1 ).putInt( 1020 ).putInt( 1440 ).putInt( 0 ).putDouble( 21.0 );
+        writeUuid( payload, 0xBBBB0002, ( short ) 0, ( short ) 0, new byte[]{ 1, 2, 3, 4, 5, 6, 7, 8 } );
+        payload.putDouble( 0.0 );              // defaultValue
+        payload.putInt( 0 );                   // nrEntries
+        payload.flip();
+
+        decoder.decode( payload );
+
+        awaitEvents( dayTimerRecorder, 2 );
+        var events = dayTimerRecorder.events();
+        assertThat( events ).hasSize( 2 );
+        assertThat( events.get( 0 ).dayTimerStates().uuid() ).isEqualTo( "aaaa0001-0000-0000-0102030405060708" );
+        assertThat( events.get( 0 ).dayTimerStates().values() ).hasSize( 2 );
+        assertThat( events.get( 0 ).dayTimerStates().values().get( 1 ).value() ).isEqualTo( 21.0 );
+        assertThat( events.get( 1 ).dayTimerStates().uuid() ).isEqualTo( "bbbb0002-0000-0000-0102030405060708" );
+        assertThat( events.get( 1 ).dayTimerStates().values() ).isEmpty();
+        assertThat( failureRecorder.size() ).isZero();
+    }
+
+    @Test
+    @DisplayName( "weather table with TWO weather events ⇨ two WeatherStatesEvent, in order" )
+    @Timeout( value = 5, unit = TimeUnit.SECONDS )
+    void weatherStates_twoEventsInOneTable_firesTwoEvents() throws Exception
+    {
+        int one = 16 + 4 + 4 + ( 5 * 4 + 6 * 8 );      // one weather event with one entry
+        primeHeader( MessageType.EVENT_TABLE_OF_WEATHER_STATES.getValue(), 2 * one );
+
+        ByteBuffer payload = ByteBuffer.allocate( 2 * one ).order( ByteOrder.LITTLE_ENDIAN );
+        for ( int i = 1; i <= 2; i++ )
+        {
+            writeUuid( payload, 0xCCCC0000 + i, ( short ) 0, ( short ) 0, new byte[]{ 1, 2, 3, 4, 5, 6, 7, 8 } );
+            payload.putInt( 1000 * i );        // lastUpdate
+            payload.putInt( 1 );               // nrEntries
+            payload.putInt( i ).putInt( 7 ).putInt( 180 ).putInt( 0 ).putInt( 50 );
+            payload.putDouble( 10.0 * i ).putDouble( 9.0 ).putDouble( 5.0 )
+                   .putDouble( 0.0 ).putDouble( 12.0 ).putDouble( 1013.0 );
+        }
+        payload.flip();
+
+        decoder.decode( payload );
+
+        awaitEvents( weatherRecorder, 2 );
+        var events = weatherRecorder.events();
+        assertThat( events ).hasSize( 2 );
+        assertThat( events.get( 0 ).weatherStates().uuid() ).isEqualTo( "cccc0001-0000-0000-0102030405060708" );
+        assertThat( events.get( 0 ).weatherStates().values().get( 0 ).temperature() ).isEqualTo( 10.0 );
+        assertThat( events.get( 1 ).weatherStates().uuid() ).isEqualTo( "cccc0002-0000-0000-0102030405060708" );
+        assertThat( events.get( 1 ).weatherStates().values().get( 0 ).temperature() ).isEqualTo( 20.0 );
+        assertThat( failureRecorder.size() ).isZero();
+    }
+
+    // ---------------------------------------------------------------------
+    // A frame that cannot be decoded must never throw: an exception here
+    // would be taken for a transport error and close the session — and the
+    // Miniserver sends the same tables again after every reconnection.
+    // ---------------------------------------------------------------------
+
+    @Test
+    @DisplayName( "daytimer payload cut in the middle of an entry ⇨ no exception, failure counted, no event" )
+    void dayTimerStates_truncatedEntry_isContained() throws Exception
+    {
+        long failuresBefore = decoder.decodingFailures();
+        int  size           = 16 + 8 + 4 + 10;             // announces one 24-byte entry, carries 10 bytes
+        primeHeader( MessageType.EVENT_TABLE_OF_DAYTIMER_STATES.getValue(), size );
+
+        ByteBuffer payload = ByteBuffer.allocate( size ).order( ByteOrder.LITTLE_ENDIAN );
+        writeUuid( payload, 0x11223344, ( short ) 0x5566, ( short ) 0x7788, new byte[]{ 1, 2, 3, 4, 5, 6, 7, 8 } );
+        payload.putDouble( 19.0 );
+        payload.putInt( 1 );
+        payload.put( new byte[ 10 ] );
+        payload.flip();
+
+        assertThatCode( () -> decoder.decode( payload ) ).doesNotThrowAnyException();
+
+        assertThat( decoder.decodingFailures() ).isEqualTo( failuresBefore + 1 );
+        assertThat( failureRecorder.size() ).isEqualTo( 1 );
+        Thread.sleep( 100 );
+        assertThat( dayTimerRecorder.count() ).isZero();
+    }
+
+    @Test
+    @DisplayName( "daytimer announcing a negative / absurd entry count ⇨ no exception, failure counted" )
+    void dayTimerStates_absurdEntryCount_isContained()
+    {
+        for ( int announced : new int[]{ -1, Integer.MAX_VALUE } )
+        {
+            long failuresBefore = decoder.decodingFailures();
+            int  size           = 16 + 8 + 4;
+            primeHeader( MessageType.EVENT_TABLE_OF_DAYTIMER_STATES.getValue(), size );
+
+            ByteBuffer payload = ByteBuffer.allocate( size ).order( ByteOrder.LITTLE_ENDIAN );
+            writeUuid( payload, 0x11223344, ( short ) 0, ( short ) 0, new byte[]{ 1, 2, 3, 4, 5, 6, 7, 8 } );
+            payload.putDouble( 19.0 );
+            payload.putInt( announced );
+            payload.flip();
+
+            assertThatCode( () -> decoder.decode( payload ) ).doesNotThrowAnyException();
+            assertThat( decoder.decodingFailures() ).isEqualTo( failuresBefore + 1 );
+        }
+    }
+
+    @Test
+    @DisplayName( "weather payload shorter than one event head ⇨ no exception, failure counted" )
+    void weatherStates_tooShort_isContained()
+    {
+        long failuresBefore = decoder.decodingFailures();
+        primeHeader( MessageType.EVENT_TABLE_OF_WEATHER_STATES.getValue(), 5 );
+
+        ByteBuffer payload = ByteBuffer.allocate( 5 ).order( ByteOrder.LITTLE_ENDIAN );
+        payload.put( new byte[ 5 ] );
+        payload.flip();
+
+        assertThatCode( () -> decoder.decode( payload ) ).doesNotThrowAnyException();
+        assertThat( decoder.decodingFailures() ).isEqualTo( failuresBefore + 1 );
+    }
+
+    @Test
+    @DisplayName( "text-state with a negative text length ⇨ no exception, failure counted, no event" )
+    void textStates_negativeLength_isContained() throws Exception
+    {
+        long failuresBefore = decoder.decodingFailures();
+        int  size           = 16 + 16 + 4;
+        primeHeader( MessageType.EVENT_TABLE_OF_TEXT_STATES.getValue(), size );
+
+        ByteBuffer payload = ByteBuffer.allocate( size ).order( ByteOrder.LITTLE_ENDIAN );
+        writeUuid( payload, 0x11223344, ( short ) 0, ( short ) 0, new byte[]{ 1, 2, 3, 4, 5, 6, 7, 8 } );
+        payload.put( new byte[ 16 ] );           // uuidIcon
+        payload.putInt( -4 );                    // textLength — corrupted
+        payload.flip();
+
+        assertThatCode( () -> decoder.decode( payload ) ).doesNotThrowAnyException();
+        assertThat( decoder.decodingFailures() ).isEqualTo( failuresBefore + 1 );
+        Thread.sleep( 100 );
+        assertThat( textRecorder.count() ).isZero();
+    }
+
+    @Test
+    @DisplayName( "text-state cut right after its UUID ⇨ no exception, failure counted" )
+    void textStates_truncatedAfterUuid_isContained()
+    {
+        long failuresBefore = decoder.decodingFailures();
+        int  size           = 16 + 6;
+        primeHeader( MessageType.EVENT_TABLE_OF_TEXT_STATES.getValue(), size );
+
+        ByteBuffer payload = ByteBuffer.allocate( size ).order( ByteOrder.LITTLE_ENDIAN );
+        writeUuid( payload, 0x11223344, ( short ) 0, ( short ) 0, new byte[]{ 1, 2, 3, 4, 5, 6, 7, 8 } );
+        payload.put( new byte[ 6 ] );
+        payload.flip();
+
+        assertThatCode( () -> decoder.decode( payload ) ).doesNotThrowAnyException();
+        assertThat( decoder.decodingFailures() ).isEqualTo( failuresBefore + 1 );
+    }
+
+    // ---------------------------------------------------------------------
+    // Ordering — the last value published must be the last value received.
+    // ---------------------------------------------------------------------
+
+    @Test
+    @DisplayName( "300 successive updates of ONE state ⇨ observers receive them in the order they were decoded" )
+    @Timeout( value = 10, unit = TimeUnit.SECONDS )
+    void valueStates_successiveUpdates_areDeliveredInOrder() throws Exception
+    {
+        int frames = 300;
+        for ( int i = 0; i < frames; i++ )
+        {
+            primeHeader( MessageType.EVENT_TABLE_OF_VALUE_STATES.getValue(), 24 );
+            ByteBuffer payload = ByteBuffer.allocate( 24 ).order( ByteOrder.LITTLE_ENDIAN );
+            writeUuid( payload, 0xDEADBEEF, ( short ) 0, ( short ) 0, new byte[]{ 1, 2, 3, 4, 5, 6, 7, 8 } );
+            payload.putDouble( i );
+            payload.flip();
+            decoder.decode( payload );
+        }
+
+        awaitEvents( valueRecorder, frames );
+        List< Double > received = valueRecorder.events().stream()
+                                               .map( e -> e.valueStates().values().get( 0 ).value() )
+                                               .toList();
+        assertThat( received ).hasSize( frames );
+        assertThat( received ).isSorted();
+        assertThat( received.getLast() ).isEqualTo( ( double ) ( frames - 1 ) );
+    }
+
+    // ---------------------------------------------------------------------
+    // A payload is held against its header
+    //
+    // "Communicating with the Miniserver", §Message Header: every message is
+    // preceded by a header that tells how large it is going to be; a header
+    // marked "estimated" is always followed by an exact one. In each test a
+    // table with another value follows the one under test: the events come
+    // in the order decoded, so what arrived before it is everything that was
+    // decoded — no waiting for something that must not happen.
+    // ---------------------------------------------------------------------
+
+    @Test
+    @DisplayName( "size = announced length ⇨ decoded, and counted as checked" )
+    @Timeout( value = 5, unit = TimeUnit.SECONDS )
+    void payloadOfTheAnnouncedSize_isDecoded() throws Exception
+    {
+        long checked    = gate.checked();
+        long mismatches = gate.mismatches();
+
+        decoder.decode( makeHeader( 2, 48 ) );
+        decoder.decode( values( 1.0, 2.0 ) );
+
+        assertThat( decodedUpToTheMarker() ).containsExactly( 1.0 );
+        assertThat( gate.checked() ).as( "the table and the marker" ).isEqualTo( checked + 2 );
+        assertThat( gate.mismatches() ).isEqualTo( mismatches );
+        assertThat( failureRecorder.size() ).isZero();
+    }
+
+    @Test
+    @DisplayName( "shorter than announced — and yet a well-formed table ⇨ not decoded, counted, reason given" )
+    @Timeout( value = 5, unit = TimeUnit.SECONDS )
+    void shorterThanAnnounced_isNotDecoded() throws Exception
+    {
+        long mismatches = gate.mismatches();
+        long failures   = decoder.decodingFailures();
+
+        // 48 bytes announced, 24 received: on its own a perfectly valid table of one value.
+        decoder.decode( makeHeader( 2, 48 ) );
+        decoder.decode( values( 1.0 ) );
+
+        assertThat( decodedUpToTheMarker() ).as( "the cut table was not decoded" ).isEmpty();
+        assertThat( gate.mismatches() ).isEqualTo( mismatches + 1 );
+        assertThat( decoder.decodingFailures() ).isEqualTo( failures + 1 );
+        assertThat( failureRecorder.last().reason() ).contains( "announced 48 bytes, received 24" );
+    }
+
+    @Test
+    @DisplayName( "longer than announced ⇨ not decoded" )
+    @Timeout( value = 5, unit = TimeUnit.SECONDS )
+    void longerThanAnnounced_isNotDecoded() throws Exception
+    {
+        long mismatches = gate.mismatches();
+
+        decoder.decode( makeHeader( 2, 24 ) );
+        decoder.decode( values( 1.0, 2.0 ) );
+
+        assertThat( decodedUpToTheMarker() ).isEmpty();
+        assertThat( gate.mismatches() ).isEqualTo( mismatches + 1 );
+        assertThat( failureRecorder.last().reason() ).contains( "announced 24 bytes, received 48" );
+    }
+
+    @Test
+    @DisplayName( "a second table after the same header has no header of its own ⇨ not decoded" )
+    @Timeout( value = 5, unit = TimeUnit.SECONDS )
+    void secondPayloadAfterTheSameHeader_isNotDecoded() throws Exception
+    {
+        long mismatches = gate.mismatches();
+
+        decoder.decode( makeHeader( 2, 24 ) );
+        decoder.decode( values( 1.0 ) );
+        decoder.decode( values( 2.0 ) );          // same size, same type — but no header announced it
+
+        assertThat( decodedUpToTheMarker() ).containsExactly( 1.0 );
+        assertThat( gate.mismatches() ).isEqualTo( mismatches + 1 );
+        assertThat( failureRecorder.last().reason() ).contains( "already used" );
+    }
+
+    @Test
+    @DisplayName( "header-check=observe ⇨ the same tables are decoded as before, and counted all the same" )
+    @Timeout( value = 5, unit = TimeUnit.SECONDS )
+    void observeMode_decodesAndCounts() throws Exception
+    {
+        long mismatches = gate.mismatches();
+        long failures   = decoder.decodingFailures();
+        gate.enforce( false );
+        try
+        {
+            decoder.decode( makeHeader( 2, 48 ) );
+            decoder.decode( values( 1.0 ) );      // another size than announced
+            decoder.decode( values( 2.0 ) );      // a second table after the same header
+
+            assertThat( decodedUpToTheMarker() ).containsExactly( 1.0, 2.0 );
+            assertThat( gate.mismatches() ).isEqualTo( mismatches + 2 );
+            assertThat( decoder.decodingFailures() ).as( "nothing was dropped" ).isEqualTo( failures );
+        }
+        finally
+        {
+            gate.enforce( true );
+        }
+    }
+
+    @Test
+    @DisplayName( "an estimated header announces no exact size ⇨ the table is decoded, nothing is compared" )
+    @Timeout( value = 5, unit = TimeUnit.SECONDS )
+    void estimatedHeader_isNotHeldAgainstThePayload() throws Exception
+    {
+        long checked    = gate.checked();
+        long mismatches = gate.mismatches();
+
+        decoder.decode( makeHeader( 2, ( byte ) 0x01, 1_000 ) );
+        decoder.decode( values( 1.0 ) );
+        // The document does not say which bit is "the first": any flag is read as "estimated".
+        decoder.decode( makeHeader( 2, ( byte ) 0x80, 1_000 ) );
+        decoder.decode( values( 2.0 ) );
+
+        assertThat( decodedUpToTheMarker() ).containsExactly( 1.0, 2.0 );
+        assertThat( gate.checked() ).as( "only the marker was compared" ).isEqualTo( checked + 1 );
+        assertThat( gate.mismatches() ).isEqualTo( mismatches );
+    }
+
+    @Test
+    @DisplayName( "estimated header, then the exact one ⇨ the exact one is what the table is held against" )
+    @Timeout( value = 5, unit = TimeUnit.SECONDS )
+    void estimatedThenExact_theExactOneCounts() throws Exception
+    {
+        long mismatches = gate.mismatches();
+
+        decoder.decode( makeHeader( 2, ( byte ) 0x01, 1_000 ) );
+        decoder.decode( makeHeader( 2, 48 ) );
+        decoder.decode( values( 1.0, 2.0 ) );     // matches the exact header
+
+        decoder.decode( makeHeader( 2, ( byte ) 0x01, 1_000 ) );
+        decoder.decode( makeHeader( 2, 48 ) );
+        decoder.decode( values( 3.0 ) );          // does not
+
+        assertThat( decodedUpToTheMarker() ).containsExactly( 1.0 );
+        assertThat( gate.mismatches() ).isEqualTo( mismatches + 1 );
+    }
+
+    @Test
+    @DisplayName( "reset() ⇨ the header in hand is forgotten: a table that follows has no header, in observe mode too" )
+    @Timeout( value = 5, unit = TimeUnit.SECONDS )
+    void reset_forgetsTheHeader() throws Exception
+    {
+        long mismatches = gate.mismatches();
+        long failures   = decoder.decodingFailures();
+        gate.enforce( false );
+        try
+        {
+            decoder.decode( makeHeader( 2, 24 ) );
+            gate.reset();                      // what a new session does
+            decoder.decode( values( 1.0 ) );
+
+            assertThat( decodedUpToTheMarker() ).as( "no type to decode it with" ).isEmpty();
+            assertThat( gate.mismatches() ).isEqualTo( mismatches + 1 );
+            assertThat( decoder.decodingFailures() ).isEqualTo( failures + 1 );
+            assertThat( failureRecorder.last().reason() ).contains( "without a preceding header" );
+        }
+        finally
+        {
+            gate.enforce( true );
+        }
+    }
+
+    @Test
+    @DisplayName( "a header without payload (keepalive answer) between two tables disturbs nothing" )
+    @Timeout( value = 5, unit = TimeUnit.SECONDS )
+    void headerOnlyMessage_betweenTwoTables() throws Exception
+    {
+        long mismatches = gate.mismatches();
+
+        decoder.decode( makeHeader( 2, 24 ) );
+        decoder.decode( values( 1.0 ) );
+        decoder.decode( makeHeader( MessageType.KEEP_ALIVE_RESPONSE.getValue(), 0 ) );
+        decoder.decode( makeHeader( 2, 24 ) );
+        decoder.decode( values( 2.0 ) );
+
+        assertThat( decodedUpToTheMarker() ).containsExactly( 1.0, 2.0 );
+        assertThat( gate.mismatches() ).isEqualTo( mismatches );
+    }
+
+    @Test
+    @DisplayName( "describeFrame: the content of a header, the size of anything else" )
+    void describeFrame_saysWhatAFrameIs()
+    {
+        byte[] header = new byte[ 8 ];
+        makeHeader( 3, 35_692 ).get( header );
+
+        assertThat( BinaryStatesDecoder.describeFrame( header ) )
+                .contains( "EVENT_TABLE_OF_TEXT_STATES" ).contains( "nextMessageLength ⇨ 35692" );
+        assertThat( BinaryStatesDecoder.describeFrame( new byte[ 24 ] ) ).isEqualTo( "24 bytes" );
+        assertThat( BinaryStatesDecoder.describeFrame( new byte[ 8 ] ) ).as( "8 bytes that do not start with 0x03" ).isEqualTo( "8 bytes" );
+        assertThat( BinaryStatesDecoder.describeFrame( null ) ).isEqualTo( "no frame" );
+    }
+
+    // ---------------------------------------------------------------------
+    // Out-of-service notice
+    // ---------------------------------------------------------------------
+
+    @Test
+    @DisplayName( "out-of-service header ⇨ SYNCHRONOUS observers are notified before decode() returns" )
+    void outOfServiceHeader_notifiesSynchronousObservers()
+    {
+        decoder.decode( makeHeader( MessageType.OUT_OF_SERVICE_INDICATOR.getValue(), 0 ) );
+
+        // No waiting: a synchronous observer has run by the time decode() returns.
+        assertThat( outOfServiceRecorder.count() ).isEqualTo( 1 );
+    }
+
+    // ---------------------------------------------------------------------
     // Helpers
     // ---------------------------------------------------------------------
+
+    /** The value that ends every "held against its header" test. */
+    private static final double MARKER = -4711.0;
+
+    /**
+     * Sends one more, well-formed table carrying {@link #MARKER}, waits for it,
+     * and returns the first value of every table decoded before it. State
+     * events are delivered in the order decoded: this list is complete.
+     */
+    private List< Double > decodedUpToTheMarker() throws InterruptedException
+    {
+        decoder.decode( makeHeader( 2, 24 ) );
+        decoder.decode( values( MARKER ) );
+
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos( 4 );
+        while ( System.nanoTime() < deadline
+                && ( valueRecorder.lastEvent() == null || firstValue( valueRecorder.lastEvent() ) != MARKER ) )
+        {
+            Thread.sleep( 2 );
+        }
+        List< Double > decoded = valueRecorder.events().stream().map( BinaryStatesDecoderTest::firstValue ).toList();
+        assertThat( decoded ).as( "the marker table arrived" ).endsWith( MARKER );
+        return decoded.subList( 0, decoded.size() - 1 );
+    }
+
+    private static double firstValue( ValueStatesEvent event )
+    {
+        return event.valueStates().values().get( 0 ).value();
+    }
+
+    /** A value table with one entry per given value (24 bytes each). */
+    private static ByteBuffer values( double... values )
+    {
+        ByteBuffer payload = ByteBuffer.allocate( 24 * values.length ).order( ByteOrder.LITTLE_ENDIAN );
+        for ( int i = 0; i < values.length; i++ )
+        {
+            writeUuid( payload, 0x10000000 + i, ( short ) 0x2222, ( short ) 0x3333, new byte[]{ 1, 2, 3, 4, 5, 6, 7, 8 } );
+            payload.putDouble( values[ i ] );
+        }
+        payload.flip();
+        return payload;
+    }
+
+    /** A header with an info byte (flags). */
+    private static ByteBuffer makeHeader( int identifier, byte info, int payloadLength )
+    {
+        ByteBuffer buf = makeHeader( identifier, payloadLength );
+        buf.put( 2, info );
+        return buf;
+    }
 
     /** Build + feed an 8-byte header frame to prime the decoder. */
     private void primeHeader( int identifier, int payloadLength )

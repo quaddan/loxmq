@@ -10,6 +10,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.quaddan.iot.loxmq.config.LoxoneConfig;
 import com.quaddan.iot.loxmq.miniserver.http.MiniserverHttpClient;
 import com.quaddan.iot.loxmq.miniserver.session.MiniserverConnectedEvent;
+import com.quaddan.iot.loxmq.util.logging.LogText;
 import io.quarkus.runtime.Startup;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.enterprise.event.ObservesAsync;
@@ -81,10 +82,15 @@ public class SdCardHealthService
     /** Last self-test result. {@code null} until the first reply lands. */
     private final AtomicReference< SdCardStatus > statusRef = new AtomicReference<>();
 
-    /** Session reached RUNNING → run the self-test once and stash the result. */
+    @Inject
+    DiagnosticsRunner diagnostics;
+
+    /** Session reached RUNNING → run the self-test once and stash the result.
+     *  Handed to {@link DiagnosticsRunner}: the test waits for the Miniserver
+     *  and must not hold back the other observers of the event. */
     void onMiniserverConnected( @ObservesAsync MiniserverConnectedEvent event )
     {
-        runSelfTest();
+        diagnostics.submit( "SD card self-test", this::runSelfTest );
     }
 
     /**
@@ -133,7 +139,7 @@ public class SdCardHealthService
             // unparseable body. Keep the last-known status; the next
             // MiniserverConnectedEvent (or on-demand run) retries.
             LOG.warnf( "SD card self-test failed — %s",
-                       e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName() );
+                       LogText.reason( e ) );
             return Optional.empty();
         }
     }

@@ -54,6 +54,45 @@ class SystemCommandRegistryTest
     }
 
     @Test
+    @DisplayName( "resolve: a fixed command is requested as it is; the value of setdatetime is encoded for the URL" )
+    void resolveGivesThePathToRequest()
+    {
+        assertThat( registry.resolve( "jdev/sys/cpu" ) ).contains( "jdev/sys/cpu" );
+        // A space cannot travel in a URL as it is: it used to make the request fail before it left.
+        assertThat( registry.resolve( "jdev/sys/setdatetime/2026-11-02 10:00:00" ) )
+                .contains( "jdev/sys/setdatetime/2026-11-02%2010:00:00" );
+        assertThat( registry.resolve( "jdev/sys/notacommand" ) ).isEmpty();
+    }
+
+    @Test
+    @DisplayName( "the value of a parameterised command cannot lead to another command" )
+    void valueCannotLeaveItsCommand()
+    {
+        // Another address hidden in the value
+        assertThat( registry.isAllowed( "jdev/sys/setdatetime/x/../../sps/restart" ) ).isFalse();
+        assertThat( registry.isAllowed( "jdev/sys/setdatetime/../reboot" ) ).isFalse();
+        assertThat( registry.isAllowed( "jdev/sys/setdatetime/.." ) ).isFalse();
+        assertThat( registry.isAllowed( "jdev/sys/setdatetime/2026-11-02 10:00:00/extra" ) ).isFalse();
+        assertThat( registry.isAllowed( "jdev/sys/setdatetime/..%2F..%2Fsps%2Frestart" ) ).isFalse();
+        assertThat( registry.isAllowed( "jdev/sys/setdatetime/a\\..\\b" ) ).isFalse();
+        // A query string or a fragment that would displace the login parameters added to the request
+        assertThat( registry.isAllowed( "jdev/sys/setdatetime/2026-11-02 10:00:00?autht=x&user=admin" ) ).isFalse();
+        assertThat( registry.isAllowed( "jdev/sys/setdatetime/2026-11-02 10:00:00#" ) ).isFalse();
+        // Control characters
+        assertThat( registry.isAllowed( "jdev/sys/setdatetime/2026-11-02\n10:00:00" ) ).isFalse();
+    }
+
+    @Test
+    @DisplayName( "the value must have the form the catalogue gives for it" )
+    void valueMustHaveTheCataloguedForm()
+    {
+        assertThat( registry.isAllowed( "jdev/sys/setdatetime/now" ) ).isFalse();
+        assertThat( registry.isAllowed( "jdev/sys/setdatetime/2026-11-02" ) ).isFalse();
+        assertThat( registry.isAllowed( "jdev/sys/setdatetime/2026-11-02T10:00:00" ) ).isFalse();
+        assertThat( registry.isAllowed( "jdev/sys/setdatetime/ " ) ).isFalse();
+    }
+
+    @Test
     @DisplayName( "user / token / crypto / control commands are refused by construction" )
     void refusesNonCatalogued()
     {

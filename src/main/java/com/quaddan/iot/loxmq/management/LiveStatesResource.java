@@ -38,10 +38,9 @@ import org.jboss.logging.Logger;
  * (room → visible categories → visible names) is computed client-side from
  * that snapshot.
  *
- * <h3>Security: JSON injection in &lt;script&gt;</h3>
- * We escape {@code </} → {@code <\/} sequences in the JSON to prevent
- * a malicious room name from the LoxAPP3 from breaking the browser's
- * script context. Standard precaution, free in CPU.
+ * <h3>Security: JSON written into a &lt;script&gt;</h3>
+ * The JSON goes through {@link PageJson#forScript(String)}: a room name of
+ * the structure file cannot end the script element it is written into.
  *
  * <h3>EventSource browser-side</h3>
  * The page opens its own {@code EventSource('/api/v1/state/stream')}
@@ -71,8 +70,8 @@ public class LiveStatesResource
 
     /**
      * {@code GET /states} — renders the "Live states" Qute page. Serialises
-     * the resolver's {@link LoxApp3MetadataResolver.Topology} to JSON (escaping
-     * {@code </} for safe inline {@code <script>} embedding; empty-topology
+     * the resolver's {@link LoxApp3MetadataResolver.Topology} to JSON (made
+     * safe for a {@code <script>} element by {@link PageJson}; empty-topology
      * fallback on serialisation failure) and hands it to the template to
      * pre-populate the filter dropdowns. Media type {@code text/html}.
      * LAN-only, unauthenticated.
@@ -91,11 +90,7 @@ public class LiveStatesResource
             LOG.warnf( e, "Failed to serialise topology — falling back to empty topology JSON" );
             json = "{\"rooms\":[],\"categories\":[],\"controls\":[]}";
         }
-        // Security: escape `</` to prevent a name from accidentally
-        // containing `</script>` and breaking the browser context. Not
-        // a real attack vector here (the LoxAPP3 comes from the
-        // Miniserver we control), but the measure is free.
-        json = json.replace( "</", "<\\/" );
-        return Templates.states( json );
+        // A name must not be able to end the <script> element it is written into.
+        return Templates.states( PageJson.forScript( json ) );
     }
 }

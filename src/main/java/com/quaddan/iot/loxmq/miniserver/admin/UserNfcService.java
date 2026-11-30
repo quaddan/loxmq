@@ -5,15 +5,13 @@
 
 package com.quaddan.iot.loxmq.miniserver.admin;
 
+import com.quaddan.iot.loxmq.miniserver.http.UrlPath;
 import com.fasterxml.jackson.databind.JsonNode;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
 
-import java.net.URLEncoder;
-import java.nio.charset.StandardCharsets;
 import java.time.Duration;
-import java.time.Instant;
 import java.util.regex.Pattern;
 
 /**
@@ -45,7 +43,6 @@ import java.util.regex.Pattern;
 @ApplicationScoped
 public class UserNfcService
 {
-    private static final Logger AUDIT = Logger.getLogger( "audit" );
     private static final Logger LOG   = Logger.getLogger( UserNfcService.class );
 
     /** Standard timeout for {@code addusernfc} / {@code removeusernfc}. */
@@ -109,8 +106,8 @@ public class UserNfcService
             tagId = "";
         }
 
-        AUDIT.infof( "%s NFC_DISCOVER — tag=%s",
-                     auditTs(),
+        AuditLog.info( "%s NFC_DISCOVER — tag=%s",
+                     AuditLog.now(),
                      tagId.isEmpty() ? "<timeout>" : tagId );
         return tagId;
     }
@@ -133,7 +130,7 @@ public class UserNfcService
      */
     public void addTagToUser( String userUuid, String tagId, String friendlyName )
     {
-        validateUuid( userUuid );
+        AdminInput.requireUuid( userUuid );
         validateTagId( tagId );
 
         UserDetail target = userService.getUser( userUuid );    // pre-flight, surfaces 404
@@ -150,13 +147,13 @@ public class UserNfcService
                 throw new IllegalArgumentException( "friendlyName too long (≤ 100 chars expected)" );
             }
             cmd = "addusernfc/" + userUuid + "/" + tagId + "/"
-                  + URLEncoder.encode( friendlyName, StandardCharsets.UTF_8 );
+                  + UrlPath.component( friendlyName );
         }
         JsonNode ll = adminClient.sendAndAwait( cmd, DEFAULT_TIMEOUT );
         AdminCommandResponses.requireOk( ll, "addusernfc " + tagId );
 
-        AUDIT.infof( "%s NFC_ADD user=%s/%s tag=%s name=%s — OK",
-                     auditTs(), userUuid, target.name(), tagId,
+        AuditLog.info( "%s NFC_ADD user=%s/%s tag=%s name=%s — OK",
+                     AuditLog.now(), userUuid, target.name(), tagId,
                      friendlyName == null ? "" : friendlyName );
         LOG.infof( "NFC tag %s added to user %s/%s", tagId, userUuid, target.name() );
     }
@@ -168,7 +165,7 @@ public class UserNfcService
      */
     public void removeTagFromUser( String userUuid, String tagId )
     {
-        validateUuid( userUuid );
+        AdminInput.requireUuid( userUuid );
         validateTagId( tagId );
 
         UserDetail target = userService.getUser( userUuid );
@@ -177,22 +174,14 @@ public class UserNfcService
         JsonNode ll  = adminClient.sendAndAwait( cmd, DEFAULT_TIMEOUT );
         AdminCommandResponses.requireOk( ll, "removeusernfc " + tagId );
 
-        AUDIT.infof( "%s NFC_REMOVE user=%s/%s tag=%s — OK",
-                     auditTs(), userUuid, target.name(), tagId );
+        AuditLog.info( "%s NFC_REMOVE user=%s/%s tag=%s — OK",
+                     AuditLog.now(), userUuid, target.name(), tagId );
         LOG.infof( "NFC tag %s removed from user %s/%s", tagId, userUuid, target.name() );
     }
 
     // ============================================================
     //  Internals
     // ============================================================
-
-    private static void validateUuid( String uuid )
-    {
-        if ( uuid == null || uuid.length() < 30 || uuid.length() > 50 )
-        {
-            throw new IllegalArgumentException( "UUID looks malformed: " + uuid );
-        }
-    }
 
     private static void validateTagId( String tagId )
     {
@@ -211,10 +200,5 @@ public class UserNfcService
             throw new IllegalArgumentException(
                     "NFC tag ID must be hex (optionally separated by ':') : " + tagId );
         }
-    }
-
-    private static String auditTs()
-    {
-        return Instant.now().toString();
     }
 }

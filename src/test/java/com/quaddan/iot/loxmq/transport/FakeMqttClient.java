@@ -48,6 +48,7 @@ public class FakeMqttClient extends HiveMqClient
 
     private final AtomicBoolean                     connected       = new AtomicBoolean( false );
     private final List< Publish >                   publishes       = new CopyOnWriteArrayList<>();
+    private final List< Publish >                   waited          = new CopyOnWriteArrayList<>();
     private final List< Subscription >              subscriptions   = new CopyOnWriteArrayList<>();
     /** Unsubscribe audit trail. Each entry is a topic filter passed to
      *  {@link #unsubscribe}. Used by tests to verify the
@@ -80,6 +81,26 @@ public class FakeMqttClient extends HiveMqClient
     public void publish( String topic, int qos, boolean retain, byte[] payload )
     {
         publishes.add( new Publish( topic, qos, retain, payload ) );
+    }
+
+    /** Recorded like any publish; {@link #waitedPublishes()} says which ones were waited for. */
+    @Override
+    public boolean publishAndWait( String topic, int qos, boolean retain, byte[] payload, java.time.Duration wait )
+    {
+        if ( !connected.get() )
+        {
+            return false;
+        }
+        Publish p = new Publish( topic, qos, retain, payload );
+        publishes.add( p );
+        waited.add( p );
+        return true;
+    }
+
+    /** The publishes made with {@code publishAndWait}, in order. */
+    public List< Publish > waitedPublishes()
+    {
+        return List.copyOf( waited );
     }
 
     @Override

@@ -225,8 +225,35 @@ class ScheduleServiceTest
 
         ArgumentCaptor< String > cmd = ArgumentCaptor.forClass( String.class );
         verify( client ).sendAndAwait( cmd.capture(), any( Duration.class ) );
-        // URLEncoder uses + for spaces; é = UTF-8 0xC3 0xA9.
-        assertThat( cmd.getValue() ).contains( "Vacances+%C3%A9t%C3%A9" );
+        // A space is %20 (the form of Loxone's own example), never '+';
+        // é = UTF-8 0xC3 0xA9.
+        assertThat( cmd.getValue() ).isEqualTo( "calendarcreateentry/Vacances%20%C3%A9t%C3%A9/2/0/7%2F15" );
+    }
+
+    @Test
+    @DisplayName( "update() writes a space in the name as %20 too" )
+    void updateEncodesName() throws Exception
+    {
+        when( client.sendAndAwait( anyString(), any( Duration.class ) ) ).thenReturn( ok( "\"ok\"" ) );
+
+        String uuid = "0a5fa72f-018b-0050-1900000000000000";
+        service.update( uuid, "Pont de mai", 2, CalendarMode.SPECIFIC_DATE, "2027/5/7" );
+
+        verify( client ).sendAndAwait( "calendarupdateentry/" + uuid + "/Pont%20de%20mai/2/2/2027%2F5%2F7",
+                                       Duration.ofSeconds( 8 ) );
+    }
+
+    @Test
+    @DisplayName( "create() refused with Code=400 → the message tells to check the calendar mode and its attributes" )
+    void createRefusedShowsTheCalendarHint() throws Exception
+    {
+        JsonNode bad = MAPPER.readTree( "{\"value\":\"\",\"Code\":\"400\"}" );
+        when( client.sendAndAwait( anyString(), any( Duration.class ) ) ).thenReturn( bad );
+
+        assertThatThrownBy( () -> service.create( "Holidays", 2, CalendarMode.WEEKDAY, "13/0" ) )
+                .isInstanceOf( AdminCommandException.class )
+                .hasMessageContaining( "Code=400" )
+                .hasMessageContaining( "calMode" );
     }
 
     @Test

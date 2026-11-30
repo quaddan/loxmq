@@ -6,12 +6,15 @@
 package com.quaddan.iot.loxmq.boot;
 
 import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
 import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -20,6 +23,7 @@ import java.nio.file.Paths;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Properties;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -82,12 +86,24 @@ import static org.assertj.core.api.Assertions.assertThat;
  *   <li>{@code openssl} on PATH (universally available on Linux CI;
  *       the test bails out with a clear message if missing).</li>
  * </ul>
+ *
+ * <h3>Skipped when the build produced the native program</h3>
+ * A native build ({@code -Pnative}) packages no jar, so there is nothing for
+ * this class to check: it reports its tests as skipped. Without that, a
+ * native run on a clean checkout fails here, and on a developer machine it
+ * "passes" by booting a {@code quarkus-run.jar} left in {@code target/} by an
+ * earlier build.
  */
 @DisplayName( "Packaged fast-jar boots under staging + prod profiles" )
 class BootProfileSmokeIT
 {
     /** Path to the packaged uberjar — produced by `mvn package` */
     private static final Path QUARKUS_RUN = Paths.get( "target", "quarkus-app", "quarkus-run.jar" );
+
+    /** What the build produced, written by Quarkus when it packages — the
+     *  file {@code @QuarkusIntegrationTest} itself reads to choose what to
+     *  launch ({@code type=jar} or {@code type=native}). */
+    private static final Path ARTIFACT_PROPERTIES = Paths.get( "target", "quarkus-artifact.properties" );
 
     /** Where the self-signed test certs live. Under target/ → wiped by
      *  `mvn clean`. Not gitignored explicitly — the parent target/ is. */
@@ -98,6 +114,9 @@ class BootProfileSmokeIT
     @BeforeAll
     static void generateSelfSignedCert() throws Exception
     {
+        Assumptions.assumeFalse( builtAsNativeProgram(),
+                                 "This build produced the native program, not the jar: nothing to check here" );
+
         Files.createDirectories( TEST_CERT_DIR );
         testCertPem = TEST_CERT_DIR.resolve( "test-cert.pem" );
         testKeyPem  = TEST_CERT_DIR.resolve( "test-key.pem" );
@@ -151,6 +170,24 @@ class BootProfileSmokeIT
         }
         assertThat( testCertPem ).exists();
         assertThat( testKeyPem ).exists();
+    }
+
+    /** {@code true} when the current build packaged the native program
+     *  (and therefore no jar). No description file — a run from an IDE
+     *  before any packaging — counts as "not native": the tests then fail
+     *  with the hint to package first. */
+    private static boolean builtAsNativeProgram() throws IOException
+    {
+        if ( !Files.exists( ARTIFACT_PROPERTIES ) )
+        {
+            return false;
+        }
+        Properties artifact = new Properties();
+        try ( InputStream in = Files.newInputStream( ARTIFACT_PROPERTIES ) )
+        {
+            artifact.load( in );
+        }
+        return "native".equals( artifact.getProperty( "type" ) );
     }
 
     @AfterAll

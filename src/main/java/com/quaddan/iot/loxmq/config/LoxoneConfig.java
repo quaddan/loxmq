@@ -107,6 +107,38 @@ public interface LoxoneConfig
          * route the browser to the Miniserver web UI instead of to ourselves.
          */
         Optional< String > publicHost();
+
+        /**
+         * Default UI colour theme applied before the first paint for a browser
+         * that has no explicit per-user choice yet (no {@code theme} key in
+         * {@code localStorage} — i.e. the {@code #theme-toggle} button was
+         * never clicked).
+         *
+         * <ul>
+         *   <li>{@code AUTO} (default) — follow the OS
+         *       {@code prefers-color-scheme} (the historical behaviour,
+         *       unchanged).</li>
+         *   <li>{@code LIGHT} / {@code DARK} — force that theme as the
+         *       default.</li>
+         * </ul>
+         *
+         * <p>A user's explicit toggle (persisted in {@code localStorage})
+         * always wins over this operator default — mirrors the i18n language
+         * precedence ({@code localStorage > navigator.language > 'en'}). The
+         * value is injected into each page's {@code <html data-default-theme=…>}
+         * via the {@code defaultTheme} Qute global
+         * ({@code util/TemplateGlobals}) and read synchronously by
+         * {@code js/theme.js} before the first paint — no flash, no extra
+         * request.
+         */
+        @WithDefault( "auto" )
+        DefaultTheme defaultTheme();
+
+        /** Operator-selectable default UI theme — see {@link #defaultTheme()}. */
+        enum DefaultTheme
+        {
+            AUTO, LIGHT, DARK
+        }
     }
 
     // ==========================================================================
@@ -179,11 +211,13 @@ public interface LoxoneConfig
          * purpose because there's no auto-retry of bootstrap (only the WS
          * session reconnects via {@code ReconnectScheduler} after a
          * successful initial RUNNING). Exiting hands control back to
-         * systemd's {@code Restart=on-failure} policy: 3 restart attempts
-         * in 5 min (see {@code service/loxmq-jvm.service}
-         * or {@code service/loxmq-native.service} — both carry the same restart policy), then
-         * stop trying. The operator sees the failure in
-         * {@code systemctl status} and fixes the config.
+         * systemd's {@code Restart=on-failure} policy (see
+         * {@code service/loxmq-jvm.service} or
+         * {@code service/loxmq-native.service} — both carry the same restart
+         * policy): a new attempt every {@code RestartSec}, with no start
+         * limit, so a broker or Miniserver that is slow to come back after a
+         * power cut is picked up automatically. A genuine config error shows
+         * as a restart loop in {@code systemctl status} / the journal.
          *
          * <p>Set to {@code false} to preserve the historical fail-soft
          * behaviour — the binding stays up after a boot failure, dashboard
@@ -240,11 +274,42 @@ public interface LoxoneConfig
         @Valid
         Subscription subscription();
 
+        @NotNull
+        @Valid
+        FirmwareCheck firmwareCheck();
+
         /** Loxone-assigned state-table type ids to decode. Defaults to 2 (value),
          *  3 (text), 4 (daytimer). Add 7 to enable weather decoding. */
         @NotEmpty
         @WithDefault( "2,3,4" )
         List< Integer > statesToDecode();
+
+        /**
+         * What happens to a message — a state table, a text reply, the
+         * structure file — that does not match the header sent before it: its
+         * size in bytes is not the announced one, or it comes without a
+         * header of its own ("Communicating with the Miniserver", §"Message
+         * Header": every message is preceded by a header that tells how large
+         * it is going to be).
+         * <ul>
+         *   <li>{@code enforce} (default) — the message is refused: a table is
+         *       not decoded, a text is not processed (during the handshake
+         *       the attempt fails and a new one is planned). It is counted
+         *       and logged.</li>
+         *   <li>{@code observe} — the message is handled as if nothing was
+         *       wrong; the difference is only counted and logged.</li>
+         * </ul>
+         * A header marked "estimated" announces no exact size and is never
+         * held against the message that follows.
+         */
+        @WithDefault( "enforce" )
+        HeaderCheck headerCheck();
+
+        /** See {@link #headerCheck()}. */
+        enum HeaderCheck
+        {
+            OBSERVE, ENFORCE
+        }
 
         /**
          * If {@code true}, the binding runs {@code bootstrap} + {@code connect}
@@ -261,6 +326,20 @@ public interface LoxoneConfig
          */
         @WithDefault( "false" )
         boolean autoConnect();
+
+        /** The comparison of the installed firmware with the latest one published by Loxone. */
+        interface FirmwareCheck
+        {
+            /**
+             * {@code true} (default): the check runs each time a session with
+             * the Miniserver is established. It is the only request loxmq
+             * sends to the internet ({@code update.loxone.com}).
+             * {@code false}: it only runs when asked for — the button on the
+             * dashboard or {@code POST /api/v1/firmware/check}.
+             */
+            @WithDefault( "true" )
+            boolean automatic();
+        }
 
         interface Connection
         {
@@ -412,23 +491,79 @@ public interface LoxoneConfig
                 @WithDefault( "/ws/rfc6455" )
                 String path();
 
+                /**
+                 * How often the Loxone {@code keepalive} command is sent. Its
+                 * one purpose is to tell the Miniserver that this client is
+                 * still there (it closes a connection on which the client
+                 * sent nothing for five minutes). It does not decide whether
+                 * the connection is alive: see {@link #lostAfterSilence()}.
+                 */
                 @NotNull
                 @WithDefault( "PT60S" )
                 Duration keepaliveInterval();
 
                 /**
-                 * How many consecutive keepalive responses may be missed
-                 * before the binding declares the Miniserver link dead and
-                 * forces a reconnect. Guards against a half-open TCP
-                 * connection (e.g. a Miniserver reboot that leaves no RST)
-                 * which the WebSocket layer never surfaces as
-                 * {@code onClose}/{@code onError}. The watchdog trips when no
-                 * keepalive response has arrived for
-                 * {@code keepaliveInterval × keepaliveMaxMissed}.
+                 * No longer used. Up to version 1.2.1 a Miniserver that went
+                 * silent was noticed by counting unanswered keepalives, three
+                 * to four minutes later; the line is now watched directly
+                 * ({@link #lostAfterSilence()}). Still accepted, so that an
+                 * installation that sets it keeps starting.
                  */
+                @Deprecated
                 @Min( 1 )
                 @WithDefault( "3" )
                 int keepaliveMaxMissed();
+
+                /**
+                 * Once the session is established: after this long without
+                 * receiving anything from the Miniserver, a WebSocket Ping is
+                 * sent — and again every such span while the silence lasts.
+                 * A Miniserver that is there answers at once. While it sends
+                 * states, no Ping goes out. Must be shorter than
+                 * {@link #lostAfterSilence()}.
+                 */
+                @NotNull
+                @WithDefault( "PT3S" )
+                Duration pingAfterSilence();
+
+                /**
+                 * Once the session is established: after this long without
+                 * receiving anything from the Miniserver — no state, no
+                 * answer to the Pings — the connection is considered lost
+                 * (power cut, cable pulled, Miniserver frozen: none of them
+                 * closes the connection). It is ended with close code 1006
+                 * and the reconnection starts at once. Zero: the line is not
+                 * watched.
+                 */
+                @NotNull
+                @WithDefault( "PT10S" )
+                Duration lostAfterSilence();
+
+                /**
+                 * Longest time one connection attempt may take, from opening
+                 * the WebSocket to the session being established (key
+                 * exchange, login, structure file, status subscription).
+                 * Past it the attempt is abandoned and a new one is planned —
+                 * so a Miniserver that accepts the connection but then stays
+                 * silent can never leave the session stuck half-way.
+                 */
+                @NotNull
+                @WithDefault( "PT30S" )
+                Duration handshakeTimeout();
+
+                /**
+                 * Largest message accepted from the Miniserver, in bytes. A
+                 * message arrives in pieces that are put together in memory:
+                 * one that grows past this size is dropped while it is being
+                 * received, counted and logged — the connection goes on.
+                 * With {@code loxone.miniserver.header-check=enforce} a
+                 * message is also never allowed to grow past the length its
+                 * header announced. The largest message of an installation
+                 * is its structure file.
+                 */
+                @Min( 1024 )
+                @WithDefault( "16777216" )
+                int maxMessageBytes();
             }
         }
 
@@ -510,6 +645,16 @@ public interface LoxoneConfig
 
             interface Token
             {
+                /**
+                 * When loxmq closes its session on purpose — it is stopping,
+                 * or the operator disconnects — it first asks the Miniserver
+                 * to cancel its token ({@code jdev/sys/killtoken}), so that no
+                 * valid token is left behind. {@code false}: the token is
+                 * left to expire on its own.
+                 */
+                @WithDefault( "true" )
+                boolean killOnClose();
+
                 @NotNull
                 @Valid
                 Refresh refresh();
@@ -703,9 +848,21 @@ public interface LoxoneConfig
             @WithDefault( "PT1S" )
             Duration initialDelay();
 
+            /** Ceiling of the exponential backoff. Kept short on purpose:
+             *  the Miniserver sits on the local network, and once it is
+             *  back — after a power cut, for instance — the session must be
+             *  back with it, not minutes later. */
+            @NotNull
+            @WithDefault( "PT30S" )
+            Duration maxDelay();
+
+            /** Wait applied when the Miniserver explicitly asks the client to
+             *  stay away for a while: login blocked after too many failed
+             *  attempts (close code 4003), no free event slot (4008). Not
+             *  part of the exponential backoff. */
             @NotNull
             @WithDefault( "PT2H" )
-            Duration maxDelay();
+            Duration longPause();
 
             @WithDefault( "2.0" )
             double multiplier();
@@ -1081,6 +1238,17 @@ public interface LoxoneConfig
                 @NotNull
                 @Valid
                 TopicSpec outOfService();
+
+                /**
+                 * Whether the connection to the Miniserver is established:
+                 * one retained JSON message, published at each change and at
+                 * each connection to the broker. Not to be confused with the
+                 * {@code will} topic ({@code status}), which says whether
+                 * loxmq itself is connected to the broker.
+                 */
+                @NotNull
+                @Valid
+                TopicSpec miniserverStatus();
 
                 /** Type 2 in the Loxone V17.0 spec. */
                 @NotNull

@@ -10,6 +10,7 @@ import com.quaddan.iot.loxmq.miniserver.session.MiniserverToken;
 import com.quaddan.iot.loxmq.config.LoxoneConfig;
 import com.quaddan.iot.loxmq.miniserver.bootstrap.BootstrapException;
 import com.quaddan.iot.loxmq.miniserver.bootstrap.BootstrapOrchestrator;
+import com.quaddan.iot.loxmq.miniserver.session.LoginRefusedException;
 import com.quaddan.iot.loxmq.miniserver.session.SessionException;
 import com.quaddan.iot.loxmq.miniserver.session.SessionOrchestrator;
 import com.quaddan.iot.loxmq.transport.MqttClient;
@@ -68,6 +69,10 @@ class BootAutoStarterTest
         starter.onStart( null );
 
         assertThat( callOrder ).containsExactly( "mqtt", "bootstrap", "session" );
+        // The wait is the one the session asks for (its handshake deadline
+        // plus a margin) — so a hanging handshake is failed and retried by
+        // the session itself, not stopped for good from here.
+        assertThat( ( ( RecordingSession ) starter.session ).lastWaitSeconds ).isEqualTo( 35 );
     }
 
     @Test
@@ -187,6 +192,25 @@ class BootAutoStarterTest
     }
 
     @Test
+    @DisplayName( "halt-on-failure=true, login REFUSED by the Miniserver → no exit: a restart would only repeat the refused login" )
+    void loginRefused_HaltOnFailure_StaysUp()
+    {
+        AtomicInteger   lastExitCode = new AtomicInteger( -1 );
+        BootAutoStarter starter      = newStarterWithHalt( true, true );
+        starter.shutdownTrigger    = lastExitCode::set;
+        starter.launchModeSupplier = () -> io.quarkus.runtime.LaunchMode.NORMAL;
+        // As the session reports it: the refusal is the cause of the failure it throws.
+        ( ( RecordingSession ) starter.session ).failure = new SessionException(
+                "Handshake failed: The Miniserver refused the login",
+                new SessionException( "The Miniserver refused the login",
+                                      new LoginRefusedException( "The Miniserver refused the login", "401" ) ) );
+
+        starter.onStart( null );
+
+        assertThat( lastExitCode.get() ).as( "no exit asked for: loxmq stays up" ).isEqualTo( -1 );
+    }
+
+    @Test
     @DisplayName( "halt-on-failure=false (fail-soft) → no shutdown even on failure" )
     void anyFailure_HaltDisabled_StaysUp()
     {
@@ -279,7 +303,17 @@ class BootAutoStarterTest
         public Boot boot() { return boot; }
 
         @Override
-        public Management management() { return java.util.Optional::empty; }
+        public Management management()
+        {
+            return new Management()
+            {
+                @Override
+                public java.util.Optional< String > publicHost() { return java.util.Optional.empty(); }
+
+                @Override
+                public Management.DefaultTheme defaultTheme() { return Management.DefaultTheme.AUTO; }
+            };
+        }
 
         @Override
         public Miniserver miniserver() { return null; }
@@ -367,10 +401,20 @@ class BootAutoStarterTest
         Runnable         recorder     = () ->
         { };
 
+        long lastWaitSeconds = -1;
+
+        /** The real one reads the configuration, which this stub does not have. */
+        @Override
+        public long handshakeWaitSeconds()
+        {
+            return 35;
+        }
+
         @Override
         public MiniserverToken connectAndWait( long timeoutSeconds )
         {
             connectCalls++;
+            lastWaitSeconds = timeoutSeconds;
             recorder.run();
             if ( failure != null )
             { throw failure; }

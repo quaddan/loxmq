@@ -15,7 +15,10 @@ import java.nio.ByteBuffer;
  * <pre>
  *   byte 0 :  binType   — always 0x03 ("Loxone binary header marker").
  *   byte 1 :  identifier — message type, see {@link MessageType}.
- *   byte 2 :  info flags. Bit 0 set ⇒ next message length is estimated, not exact.
+ *   byte 2 :  info flags. "1st Bit: Estimated" ⇒ the length is only estimated; an
+ *             estimated header is always followed by an exact one. The document
+ *             does not say which bit is the first, and the other seven are
+ *             reserved: any non-zero value is read as "estimated".
  *   byte 3 :  reserved (currently unused).
  *   bytes 4-7: uint32 little-endian, length in bytes of the payload that follows
  *             in the next WebSocket binary frame (or 0 for header-only messages
@@ -101,6 +104,12 @@ final class MessageHeader
     public MessageType getNextMessageType() { return nextMessageType; }
 
     public int getNextMessageLength() { return nextMessageLength; }
+
+    /** The announced length as the unsigned number it is on the wire. */
+    public long announcedLength() { return Integer.toUnsignedLong( nextMessageLength ); }
+
+    /** {@code true} when the announced length is only an estimate (see the class comment). */
+    public boolean isSizeEstimated() { return isNextMessageSizeEstimated; }
 
     public boolean isOutOfServiceMessage()
     {

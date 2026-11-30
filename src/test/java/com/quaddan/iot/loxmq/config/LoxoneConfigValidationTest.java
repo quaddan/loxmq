@@ -63,7 +63,7 @@ class LoxoneConfigValidationTest
         p.put( "loxone.transport.topics.will.qos", "2" );
         // Publish endpoints — topic + qos required for every TopicSpec.
         for ( String name : new String[]{
-                "app-info", "command-response", "lox-app3", "out-of-service",
+                "app-info", "command-response", "lox-app3", "out-of-service", "miniserver-status",
                 "value-states", "text-states", "day-timer-states", "weather-states" } )
         {
             p.put( "loxone.transport.topics.publish." + name + ".topic", "iot/test/" + name );
@@ -261,7 +261,11 @@ class LoxoneConfigValidationTest
     void duration_default_parses()
     {
         LoxoneConfig c = buildMapping( minimalValid() );
-        assertThat( c.miniserver().reconnect().maxDelay() ).hasHours( 2 );
+        assertThat( c.miniserver().reconnect().maxDelay() ).hasSeconds( 30 );
+        assertThat( c.miniserver().connection().ws().pingAfterSilence() ).hasSeconds( 3 );
+        assertThat( c.miniserver().connection().ws().lostAfterSilence() ).hasSeconds( 10 );
+        assertThat( c.miniserver().reconnect().longPause() ).hasHours( 2 );
+        assertThat( c.miniserver().connection().ws().handshakeTimeout() ).hasSeconds( 30 );
         assertThat( c.miniserver().crypto().salt().maxAge() ).hasHours( 1 );
     }
 

@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en" data-i18n-page-title="commands.pageTitle">
+<html lang="en" data-i18n-page-title="commands.pageTitle" data-default-theme="{defaultTheme}">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -7,6 +7,8 @@
     <link rel="icon" type="image/svg+xml" href="/favicon.svg">
     <!-- i18n FR/EN/DE. -->
     <script src="/js/i18n.js?v={cacheBust}"></script>
+    <link rel="stylesheet" href="/css/theme.css?v={cacheBust}">
+    <script src="/js/theme.js?v={cacheBust}"></script>
     <style>
         :root {
             --bg: #0e1116; --bg-panel: #161b22; --bg-panel-hover: #1c232b;
@@ -29,7 +31,7 @@
                             border: 1px solid transparent; border-radius: 4px; font-size: 0.85rem;
                             text-transform: uppercase; letter-spacing: 0.05em; }
         header nav.tabs a:hover { color: var(--fg); background: var(--bg-panel-hover); }
-        header nav.tabs a.active { color: var(--accent); border-color: var(--accent); }
+        header nav.tabs a.active { color: var(--accent-ink); border-color: var(--accent-ink); }
         header .lang-switcher {
             background-color: var(--bg); color: var(--fg);
             background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%238b949e' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='12' r='10'/%3E%3Cline x1='2' y1='12' x2='22' y2='12'/%3E%3Cpath d='M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z'/%3E%3C/svg%3E");
@@ -80,7 +82,7 @@
         .state-list .state-name { color: var(--fg-dim); }
         .state-list .state-val  { color: var(--fg); text-align: right; word-break: break-word; }
         .state-list .state-val.fresh { animation: flash 0.6s ease-out; }
-        @keyframes flash { from { color: var(--accent); } to { color: var(--fg); } }
+        @keyframes flash { from { color: var(--accent-ink); } to { color: var(--fg); } }
         /* "UUID not found": Room + Category show "Unknown" in red, filter tinted.
            "input.invalid": custom command typed with an empty UUID field. */
         select.notfound, input.notfound, input.invalid { color: var(--accent-down); border-color: var(--accent-down); }
@@ -106,14 +108,14 @@
         .hdr-row { display: flex; align-items: center; gap: 0.5rem; }
         .help-btn { flex: none; width: 1.3rem; height: 1.3rem; padding: 0; line-height: 1;
                     border: 1px solid var(--accent); border-radius: 50%; background: transparent;
-                    color: var(--accent); font-size: 0.78rem; font-weight: 700; cursor: pointer; }
+                    color: var(--accent-ink); font-size: 0.78rem; font-weight: 700; cursor: pointer; }
         .help-btn[aria-expanded="true"] { background: var(--accent); color: #07101d; }
         .help-box { white-space: pre-line; margin-top: 0.3rem; padding: 0.6rem 0.75rem;
                     background: var(--bg); border: 1px solid var(--border); border-radius: 4px;
                     font-size: 0.75rem; color: var(--fg-dim); line-height: 1.65; }
     </style>
     <!-- Shared button hover/focus/press feedback — loaded last so it wins. -->
-    <link rel="stylesheet" href="/css/button-fx.css?v=1">
+    <link rel="stylesheet" href="/css/button-fx.css?v={cacheBust}">
 </head>
 <body>
     <header>
@@ -130,6 +132,7 @@
             <a href="/logs"      data-i18n="nav.logs">Logs</a>
             <a href="/system"    data-i18n="nav.system">System</a>
         </nav>
+        <button id="theme-toggle" class="theme-toggle" type="button" data-i18n-attr="title:theme.toggle" aria-label="Theme">☀️</button>
         <select class="lang-switcher" data-i18n-switcher data-i18n-attr="title:lang.label">
             <option value="fr">Français</option>
             <option value="en">English</option>

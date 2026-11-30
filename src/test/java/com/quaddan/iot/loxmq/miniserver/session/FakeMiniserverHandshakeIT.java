@@ -65,7 +65,7 @@ class FakeMiniserverHandshakeIT
         // 2. Connect — drives the WS handshake to RUNNING. The endpoint
         //    blocks until either RUNNING reached OR a step fails. On
         //    success it returns 200 with the session payload from
-        //    ManagementResource#connect — status="success" + state name
+        //    SessionResource#connect — status="success" + state name
         //    + token metadata. 502 here would mean a step in the
         //    scripted dialog rejected — most likely the LoxAPP3 JSON
         //    shape or the getjwt fields.

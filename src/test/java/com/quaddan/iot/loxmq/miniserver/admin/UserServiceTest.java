@@ -487,8 +487,8 @@ class UserServiceTest
     {
         when( client.sendAndAwait( anyString(), any( Duration.class ) ) ).thenReturn( ok( "true" ) );
         service.isUserIdAvailable( "a b/c" );
-        // URLEncoder.encode treats space as '+' and '/' as %2F.
-        verify( client ).sendAndAwait( "checkuserid/a+b%2Fc", Duration.ofSeconds( 8 ) );
+        // A space is %20 (never '+'), a '/' is %2F.
+        verify( client ).sendAndAwait( "checkuserid/a%20b%2Fc", Duration.ofSeconds( 8 ) );
     }
 
     @Test

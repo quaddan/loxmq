@@ -72,6 +72,10 @@ class LoxoneConfigInjectionTest
         assertNotNull( conn.ws(), "Ws sub-block must be a value, not null" );
         assertEquals( "/ws/rfc6455", conn.ws().path() );
         assertEquals( Duration.ofSeconds( 60 ), conn.ws().keepaliveInterval() );
+        assertEquals( Duration.ofSeconds( 30 ), conn.ws().handshakeTimeout() );
+        // The line is watched: a Ping after 3 s of silence, lost after 10 s.
+        assertEquals( Duration.ofSeconds( 3 ), conn.ws().pingAfterSilence() );
+        assertEquals( Duration.ofSeconds( 10 ), conn.ws().lostAfterSilence() );
     }
 
     @Test
@@ -96,6 +100,7 @@ class LoxoneConfigInjectionTest
         assertEquals( "ZmFrZV91c2Vy", sec.credentials().user() );
         assertEquals( "ZmFrZV9wYXNz", sec.credentials().password() );
 
+        assertTrue( sec.token().killOnClose(), "a session closed on purpose has its token cancelled, unless told otherwise" );
         var refresh = sec.token().refresh();
         assertEquals( LocalTime.of( 4, 30 ), refresh.delayTime() );
         assertEquals( Duration.ofHours( 24 ), refresh.period() );
@@ -151,7 +156,10 @@ class LoxoneConfigInjectionTest
         var rec = config.miniserver().reconnect();
         assertTrue( rec.enable() );
         assertEquals( Duration.ofSeconds( 1 ), rec.initialDelay() );
-        assertEquals( Duration.ofHours( 2 ), rec.maxDelay() );
+        // The backoff ceiling is short (LAN device); the long pause asked by
+        // the Miniserver is a separate setting.
+        assertEquals( Duration.ofSeconds( 30 ), rec.maxDelay() );
+        assertEquals( Duration.ofHours( 2 ), rec.longPause() );
         assertEquals( 2.0, rec.multiplier() );
         assertEquals( 0.2, rec.jitterFactor() );
     }
@@ -221,6 +229,10 @@ class LoxoneConfigInjectionTest
         assertEquals( expectedPrefix + "/command_response", topics.publish().commandResponse().topic() );
         assertEquals( expectedPrefix + "/loxapp3", topics.publish().loxApp3().topic() );
         assertEquals( expectedPrefix + "/out_of_service", topics.publish().outOfService().topic() );
+        // Is the Miniserver connected: retained, so that a consumer that
+        // subscribes later is told at once.
+        assertEquals( expectedPrefix + "/miniserver_status", topics.publish().miniserverStatus().topic() );
+        assertTrue( topics.publish().miniserverStatus().retain() );
         // Topic schema uses the type_<N> form
         // where N is the Loxone identifier (2 value, 3 text, 4 daytimer, 7 weather).
         assertEquals( expectedPrefix + "/states/type_2", topics.publish().valueStates().topic() );

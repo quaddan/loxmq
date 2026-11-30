@@ -57,6 +57,18 @@ quarkus:
       "com.quaddan.iot.loxmq.transport.publish.CommandResponsePublisher":
         level: DEBUG
 
+  # Observability (LGTM) Dev Service — OFF in dev. quarkus-opentelemetry pulls in
+  # quarkus-observability-devservices-lgtm, which otherwise starts a
+  # grafana/otel-lgtm Testcontainer (Grafana + OTel Collector + Loki + Prometheus
+  # + Tempo + Pyroscope) + Ryuk on EVERY `quarkus:dev` — several seconds of
+  # startup (plus a one-off image pull) and a 180 s HTTP wait on Grafana.
+  # Pointless here: the OTel SDK is disabled by default
+  # (quarkus.otel.sdk.disabled=true in application.yaml), so nothing is exported
+  # to it. Flip to true (and enable the SDK) only when you actually want to
+  # inspect traces/metrics in the bundled Grafana.
+  observability:
+    enabled: false
+
   swagger-ui:
     # always exposed in dev.
     always-include: true

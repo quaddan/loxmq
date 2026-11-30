@@ -70,10 +70,9 @@ import static org.hamcrest.Matchers.equalTo;
  *
  * <h3>What this deliberately doesn't cover</h3>
  * <ul>
- *   <li>Behavior of the {@code MqttReconnectScheduler} (the OOS-specific
- *       scheduler) — that's triggered by a {@code MiniserverOutOfServiceEvent},
- *       not a broker drop. Covered by {@code MqttReconnectSchedulerTest}
- *       at the unit level.</li>
+ *   <li>What happens on a {@code MiniserverOutOfServiceEvent} — the broker
+ *       session is left alone then, see
+ *       {@code OutOfServiceMqttReconnectorTest}.</li>
  *   <li>The miniserver session — same as {@code LiveBrokerIT}, no fake
  *       Loxone WS server up.</li>
  *   <li>Queued publishes during the outage. The binding fires

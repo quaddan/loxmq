@@ -11,9 +11,11 @@ package com.quaddan.iot.loxmq.miniserver.session;
  * <i>Websocket Close Codes</i> and <i>What can go wrong</i>.
  * <p>
  * The standard RFC 6455 codes (1000-1015) are not enumerated here; they map
- * to {@link #STANDARD_OR_UNKNOWN}. Only the Loxone-specific {@code 4xxx}
- * range needs explicit handling — each carries a distinct recommended
- * client response.
+ * to {@link #STANDARD_OR_UNKNOWN}. The Loxone-specific {@code 4xxx} range
+ * needs explicit handling — each carries a distinct recommended client
+ * response — and so does {@code 1006}: no peer ever sends it, it is how a
+ * connection that ended without a Close frame is reported — by the transport
+ * itself when the Miniserver went silent ({@link #CONNECTION_LOST}).
  *
  * <h3>Close-code representation</h3>
  * This binding uses the JDK's {@link java.net.http.WebSocket}, which exposes
@@ -45,6 +47,9 @@ public enum LoxoneCloseCode
      * 4004 — Some user (not necessarily the current one) was changed by an
      * administrator. The miniserver invalidates all sessions to force a
      * clean state. Safe to reconnect — the new handshake obtains a fresh token.
+     * Since 17.3 also sent when the user has to set a new password (reason
+     * {@code pwdChangeRequired}): the login that follows is then refused, and
+     * that refusal says why (see {@code SessionOrchestrator}, loginRefused).
      */
     SOME_USER_CHANGED(
             4004,
@@ -75,15 +80,17 @@ public enum LoxoneCloseCode
             ReconnectPolicy.DO_NOT_RECONNECT ),
 
     /**
-     * 4007 — Miniserver is performing a firmware update. It will be
-     * unavailable for a few minutes. Reconnecting too aggressively wastes
-     * attempts.
+     * 4007 — Miniserver is performing a firmware update (spec: <i>"The
+     * Miniserver is currently performing an update"</i>). It is unavailable
+     * for a few minutes, then comes back by itself — the very situation the
+     * fixed out-of-service cadence exists for. A long pause here would leave
+     * the binding offline for hours after an update that took minutes.
      */
     MINISERVER_UPDATING(
             4007,
             "Miniserver is currently performing an update and will be unavailable for a few minutes. "
-            + "Pausing reconnection.",
-            ReconnectPolicy.LONG_PAUSE ),
+            + "Reconnecting on the fixed out-of-service cadence (initial delay + retry interval).",
+            ReconnectPolicy.OUT_OF_SERVICE ),
 
     /**
      * 4008 — Miniserver has no event slots left for this client. Per spec
@@ -114,8 +121,30 @@ public enum LoxoneCloseCode
             ReconnectPolicy.OUT_OF_SERVICE ),
 
     /**
-     * RFC 6455 standard close codes (1000 normal, 1001 going away, 1006
-     * abnormal, etc.) and anything we don't recognise. Standard backoff applies.
+     * 1006 — not a code the Miniserver sends: the WebSocket standard
+     * (RFC 6455 §7.4.1) keeps it for a connection that ended without a Close
+     * frame. Two things report it:
+     * <ul>
+     *   <li>the transport, when nothing has been received for
+     *       {@code loxone.miniserver.connection.ws.lost-after-silence} — the
+     *       Miniserver was switched off, a cable was pulled, it froze: none
+     *       of them closes the connection;</li>
+     *   <li>the WebSocket client of the JDK, when the other side ends the
+     *       connection without the closing exchange — it just hangs up. (A
+     *       connection that is reset, instead, is reported as an error.)</li>
+     * </ul>
+     * Nothing tells for how long the Miniserver will be away: reconnect at
+     * once, then with the ordinary backoff, whose ceiling is short.
+     */
+    CONNECTION_LOST(
+            1006,
+            "The connection to the Miniserver ended without a closure: it stopped answering (power cut, network, "
+            + "frozen) or hung up. Reconnecting now, then at short intervals until it is back.",
+            ReconnectPolicy.NORMAL ),
+
+    /**
+     * RFC 6455 standard close codes (1000 normal, 1001 going away, etc.) and
+     * anything we don't recognise. Standard backoff applies.
      */
     STANDARD_OR_UNKNOWN(
             -1,
@@ -172,10 +201,10 @@ public enum LoxoneCloseCode
         NORMAL,
 
         /**
-         * Force the next-attempt delay to {@code maxDelay} regardless of
-         * the current backoff position. Used when the miniserver explicitly
-         * indicates a transient but non-trivial unavailability (firmware
-         * update, slot exhaustion, login block).
+         * Wait {@code reconnect.long-pause} before the next attempt,
+         * regardless of the current backoff position. Used when the
+         * miniserver explicitly asks the client to stay away for a while
+         * (login block, slot exhaustion).
          */
         LONG_PAUSE,
 

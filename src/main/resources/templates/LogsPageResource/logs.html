@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en" data-i18n-page-title="logs.pageTitle">
+<html lang="en" data-i18n-page-title="logs.pageTitle" data-default-theme="{defaultTheme}">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -7,6 +7,9 @@
     <link rel="icon" type="image/svg+xml" href="/favicon.svg">
     <!-- i18n FR/EN/DE. -->
     <script src="/js/i18n.js?v={cacheBust}"></script>
+    <link rel="stylesheet" href="/css/theme.css?v={cacheBust}">
+    <script src="/js/theme.js?v={cacheBust}"></script>
+    <script src="/js/html.js?v={cacheBust}"></script>
     <style>
         :root {
             --bg: #0e1116;
@@ -53,7 +56,7 @@
             font-size: 0.85rem; text-transform: uppercase; letter-spacing: 0.05em;
         }
         header nav.tabs a:hover { color: var(--fg); background: var(--bg-panel-hover); }
-        header nav.tabs a.active { color: var(--accent); border-color: var(--accent); }
+        header nav.tabs a.active { color: var(--accent-ink); border-color: var(--accent-ink); }
         /* i18n language combobox. */
         header .lang-switcher {
             /* Globe icon (inline SVG, fg-dim stroke) pinned to the left ;
@@ -68,7 +71,7 @@
             padding: 0.35rem 0.5rem 0.35rem 1.9rem; font-family: inherit;
             font-size: 0.8rem; cursor: pointer;
         }
-        header .lang-switcher:hover { border-color: var(--accent); }
+        header .lang-switcher:hover { border-color: var(--accent-ink); }
         main { padding: 2rem; max-width: 1400px; margin: 0 auto; }
         .panel {
             background: var(--bg-panel); border: 1px solid var(--border);
@@ -122,16 +125,16 @@
             font-family: var(--mono);
         }
         pre.viewer {
-            background: #0a0d12; border: 1px solid var(--border); border-radius: 4px;
-            color: var(--fg); font-family: var(--mono); font-size: 0.8rem;
+            background: var(--bg-code); border: 1px solid var(--border); border-radius: 4px;
+            color: var(--fg-code); font-family: var(--mono); font-size: 0.8rem;
             padding: 1rem; margin: 0;
             height: 70vh; overflow: auto; white-space: pre-wrap; word-break: break-all;
         }
         pre.viewer .lvl-error { color: var(--accent-down); }
         pre.viewer .lvl-warn  { color: var(--accent-warn); }
-        pre.viewer .lvl-info  { color: var(--fg); }
-        pre.viewer .lvl-debug { color: var(--fg-dim); opacity: 0.85; }
-        pre.viewer .lvl-trace { color: var(--fg-dim); opacity: 0.65; }
+        pre.viewer .lvl-info  { color: var(--fg-code); }
+        pre.viewer .lvl-debug { color: var(--fg-code); opacity: 0.85; }
+        pre.viewer .lvl-trace { color: var(--fg-code); opacity: 0.65; }
         pre.viewer .hl { background: rgba(88, 166, 255, 0.18); border-radius: 2px; }
         .files {
             display: flex; flex-wrap: wrap; gap: 1rem;
@@ -143,7 +146,7 @@
             cursor: pointer; display: flex; flex-direction: column; align-items: flex-start;
             min-width: 12rem;
         }
-        .files button.file.active { border-color: var(--accent); color: var(--accent); }
+        .files button.file.active { border-color: var(--accent-ink); color: var(--accent-ink); }
         .files button.file .meta {
             color: var(--fg-dim); font-size: 0.7rem; margin-top: 0.2rem;
         }
@@ -164,13 +167,13 @@
             color: var(--fg-dim); font-size: 0.75rem; font-family: var(--mono);
             padding: 1rem 2rem 2rem 2rem; text-align: center;
         }
-        footer.foot a { color: var(--accent); text-decoration: none; }
+        footer.foot a { color: var(--accent-ink); text-decoration: none; }
     </style>
     <!-- Shared responsive overrides — must load AFTER the inline <style> above
          so its mobile rules win by source order. See css/mobile.css. -->
-    <link rel="stylesheet" href="/css/mobile.css?v=8">
+    <link rel="stylesheet" href="/css/mobile.css?v={cacheBust}">
     <!-- Shared button hover/focus/press feedback — loaded last so it wins. -->
-    <link rel="stylesheet" href="/css/button-fx.css?v=1">
+    <link rel="stylesheet" href="/css/button-fx.css?v={cacheBust}">
 </head>
 <body>
     <header>
@@ -188,6 +191,7 @@
             <a href="/system"    data-i18n="nav.system">System</a>
         </nav>
         <!-- Language combobox. -->
+        <button id="theme-toggle" class="theme-toggle" type="button" data-i18n-attr="title:theme.toggle" aria-label="Theme">☀️</button>
         <select class="lang-switcher" data-i18n-switcher data-i18n-attr="title:lang.label">
             <option value="fr">Français</option>
             <option value="en">English</option>
@@ -218,7 +222,7 @@
                 </label>
                 <label data-i18n-attr="title:logs.label.minLevelTitle" title="Shows severity ≥ selected (e.g. WARN → WARN + ERROR). Stack trace continuation lines inherit their parent entry's level."><span data-i18n="logs.label.minLevel">Min level</span>
                     <select id="level">
-                        <option value="">all</option>
+                        <option value="" data-i18n="logs.level.all">all</option>
                         <option value="ERROR">ERROR</option>
                         <option value="WARN">WARN+</option>
                         <option value="INFO">INFO+</option>
@@ -227,10 +231,10 @@
                     </select>
                 </label>
                 <label><span data-i18n="common.filter">Filter</span>
-                    <input type="text" id="filter" placeholder="substring or regex (case-insensitive)">
+                    <input type="text" id="filter" placeholder="substring or regex (case-insensitive)" data-i18n-attr="placeholder:logs.filter.placeholder">
                 </label>
                 <label>
-                    <input type="checkbox" id="auto-refresh"> auto (1s)
+                    <input type="checkbox" id="auto-refresh"> <span data-i18n="logs.label.auto">auto (1s)</span>
                 </label>
                 <button id="refresh" type="button" style="margin-left: 0.5rem;" data-i18n="logs.btn.refresh">Refresh</button>
                 <span class="status" id="status"></span>
@@ -240,7 +244,7 @@
     </main>
 
     <footer class="foot">
-        Server-rendered Qute · talks to
+        <a href="/" data-i18n="common.backToDashboard">← Dashboard</a> ·
         <a href="/api/v1/logs">/api/v1/logs</a>
         ·
         <a href="/api/v1/logs/application.log?tail=500">/api/v1/logs/&lt;file&gt;?tail=N</a>
@@ -321,10 +325,6 @@
             return null;
         }
 
-        function escapeHtml(s) {
-            return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-        }
-
         function applyClientSideFilters(text) {
             const level = levelEl.value;
             // Severity-≥ semantics. maxRank = +∞ when no level filter
@@ -367,11 +367,9 @@
                 }
                 if (filterRe && !filterRe.test(line)) continue;
                 const cls = levelClass(line);
-                let html = escapeHtml(line);
-                if (filterRe) {
-                    // Highlight matches on the escaped HTML.
-                    html = html.replace(filterRe, (m) => '<span class="hl">' + m + '</span>');
-                }
+                // The match is highlighted in the line as it is, each piece
+                // escaped on its own (see html.js).
+                const html = filterRe ? highlightHtml(line, filterRe, 'hl') : escapeHtml(line);
                 out.push(cls ? '<span class="' + cls + '">' + html + '</span>' : html);
             }
             return out.join('\n');
@@ -437,7 +435,7 @@
                 if (!r.ok) throw new Error('HTTP ' + r.status);
                 const data = await r.json();
                 if (!data || data.length === 0) {
-                    filesEl.innerHTML = '<span class="empty">No log files yet — nothing flushed to disk so far.</span>';
+                    filesEl.innerHTML = '<span class="empty">' + escapeHtml(t('logs.empty.noFiles')) + '</span>';
                     return;
                 }
                 filesEl.innerHTML = '';
@@ -453,7 +451,7 @@
                     filesEl.appendChild(btn);
                 }
             } catch (e) {
-                filesEl.innerHTML = '<span class="empty">Could not list files (' + escapeHtml(e.message) + ')</span>';
+                filesEl.innerHTML = '<span class="empty">' + escapeHtml(t('logs.error.list', { error: e.message })) + '</span>';
             }
         }
 
@@ -476,7 +474,7 @@
             var wasAtBottom = isViewerAtBottom();
             var savedScroll = viewerEl.scrollTop;
             var html = applyClientSideFilters(disp);
-            viewerEl.innerHTML = html || '<span class="empty">No lines match the current filter.</span>';
+            viewerEl.innerHTML = html || '<span class="empty">' + escapeHtml(t('logs.empty.noMatch')) + '</span>';
             viewerEl.scrollTop = wasAtBottom ? viewerEl.scrollHeight : savedScroll;
             var total = disp ? disp.split('\n').length : 0;
             statusEl.textContent = currentFile + ' · ' + total + ' lines · ' + humanTime(Date.now());
@@ -500,7 +498,7 @@
         // Used on file-select, manual Refresh and tail-size change.
         async function loadContent() {
             if (!currentFile) {
-                viewerEl.textContent = 'Select a log file above to view its contents.';
+                viewerEl.textContent = t('logs.empty.select');
                 return;
             }
             if (abortCtl) { abortCtl.abort(); }

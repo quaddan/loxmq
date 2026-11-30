@@ -45,5 +45,5 @@ deployment). Redact any credentials.
 ## Additional context
 
 Anything else that may help: a `curl /api/v1/state | jq` snapshot, the
-relevant `application*.yml` overrides, a diagram of the network topology
+relevant `application*.yaml` overrides, a diagram of the network topology
 if non-trivial.

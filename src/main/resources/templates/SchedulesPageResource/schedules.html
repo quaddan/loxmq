@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en" data-i18n-page-title="schedules.pageTitle">
+<html lang="en" data-i18n-page-title="schedules.pageTitle" data-default-theme="{defaultTheme}">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -13,6 +13,9 @@
          localStorage('lang') > navigator.language > 'en'. The module exposes
          t(), setLang(), getLang(), applyI18n() on window. -->
     <script src="/js/i18n.js?v={cacheBust}"></script>
+    <link rel="stylesheet" href="/css/theme.css?v={cacheBust}">
+    <script src="/js/theme.js?v={cacheBust}"></script>
+    <script src="/js/html.js?v={cacheBust}"></script>
     <style>
         :root {
             --bg: #0e1116;
@@ -65,7 +68,7 @@
             font-size: 0.85rem; text-transform: uppercase; letter-spacing: 0.05em;
         }
         header nav.tabs a:hover { color: var(--fg); background: var(--bg-panel-hover); }
-        header nav.tabs a.active { color: var(--accent); border-color: var(--accent); }
+        header nav.tabs a.active { color: var(--accent-ink); border-color: var(--accent-ink); }
         /* Language combobox in the header (i18n FR/EN/DE).
            Minimal style aligned with the tabs (font-size, border, padding). */
         header .lang-switcher {
@@ -81,7 +84,7 @@
             padding: 0.35rem 0.5rem 0.35rem 1.9rem; font-family: inherit;
             font-size: 0.8rem; cursor: pointer;
         }
-        header .lang-switcher:hover { border-color: var(--accent); }
+        header .lang-switcher:hover { border-color: var(--accent-ink); }
         main { padding: 2rem; max-width: 1400px; margin: 0 auto; }
         .panel {
             background: var(--bg-panel); border: 1px solid var(--border);
@@ -135,7 +138,7 @@
            "primary action" usage (Add schedule, Save changes, etc.). */
         button.btn-primary {
             background: var(--accent); color: #000;
-            border-color: var(--accent);
+            border-color: var(--accent-ink);
             padding: 0.55rem 1.2rem; font-size: 0.85rem; font-weight: 600;
         }
         /* Add / create → green (constructive). */
@@ -242,13 +245,13 @@
             padding: 1rem 2rem; color: var(--fg-dim); font-size: 0.8rem;
             text-align: center; border-top: 1px solid var(--border);
         }
-        a { color: var(--accent); }
+        a { color: var(--accent-ink); }
     </style>
     <!-- Shared responsive overrides — must load AFTER the inline <style> above
          so its mobile rules win by source order. See css/mobile.css. -->
-    <link rel="stylesheet" href="/css/mobile.css?v=8">
+    <link rel="stylesheet" href="/css/mobile.css?v={cacheBust}">
     <!-- Shared button hover/focus/press feedback — loaded last so it wins. -->
-    <link rel="stylesheet" href="/css/button-fx.css?v=1">
+    <link rel="stylesheet" href="/css/button-fx.css?v={cacheBust}">
 </head>
 <body>
     <header>
@@ -268,6 +271,7 @@
         <!-- Language combobox. The i18n.js module (loaded in <head>)
              automatically wires up the change handler and syncs the
              current value at boot. -->
+        <button id="theme-toggle" class="theme-toggle" type="button" data-i18n-attr="title:theme.toggle" aria-label="Theme">☀️</button>
         <select class="lang-switcher" data-i18n-switcher data-i18n-attr="title:lang.label">
             <option value="fr">Français</option>
             <option value="en">English</option>
@@ -801,12 +805,6 @@
                 statusBar.textContent = text || '';
             }
 
-            function escapeHtml(s) {
-                return String(s == null ? '' : s)
-                    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-                    .replace(/"/g, '&quot;');
-            }
-
             // Loxone V17 returns the calMode attributes EXPLODED into named
             // fields (startMonth, startDay, easterOffset, …) instead of the
             // slash-delimited calModeAttr from the spec. This helper formats that
@@ -865,7 +863,7 @@
                 active:   { bg: 'var(--accent-up)',    fg: '#000' },
                 pending:  { bg: 'var(--accent-warn)',  fg: '#000' },
                 expired:  { bg: 'var(--accent-down)',  fg: '#000' },
-                inactive: { bg: 'var(--fg-dim)',       fg: '#000' },
+                inactive: { bg: '#8b949e',             fg: '#000' },
                 unknown:  { bg: 'var(--accent-down)',  fg: '#000' }
             };
 

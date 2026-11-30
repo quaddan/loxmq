@@ -24,21 +24,21 @@ class AdminCommandResponsesTest
     // ------------------------------------------------------------------
 
     @Test
-    @DisplayName( "400 + addschedule → keeps calMode hint" )
+    @DisplayName( "400 + calendarcreateentry → keeps calMode hint" )
     void schedule400KeepsCalModeHint()
     {
         String msg = AdminCommandResponses.decorateCodeError(
-                "400", "addschedule/foo", "" );
+                "400", "calendarcreateentry/Holidays/2/5/13%2F0", "" );
         assertThat( msg ).contains( "calMode" );
         assertThat( msg ).contains( "WEEKDAY needs 3" );
     }
 
     @Test
-    @DisplayName( "400 + updateschedule → keeps calMode hint" )
+    @DisplayName( "400 + calendarupdateentry → keeps calMode hint" )
     void updateSchedule400KeepsCalModeHint()
     {
         String msg = AdminCommandResponses.decorateCodeError(
-                "400", "updateschedule/uuid/foo", "" );
+                "400", "calendarupdateentry/0a5fa72f-018b-0050-1900000000000000/Holidays/2/5/13%2F0", "" );
         assertThat( msg ).contains( "calMode" );
     }
 
@@ -122,8 +122,8 @@ class AdminCommandResponsesTest
     void envelopeShapePreserved()
     {
         String msg = AdminCommandResponses.decorateCodeError(
-                "400", "addschedule/foo", "details" );
-        assertThat( msg ).startsWith( "Miniserver rejected addschedule/foo : Code=400" );
+                "400", "calendarcreateentry/foo", "details" );
+        assertThat( msg ).startsWith( "Miniserver rejected calendarcreateentry/foo : Code=400" );
         assertThat( msg ).contains( "value=details" );
     }
 }

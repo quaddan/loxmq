@@ -55,12 +55,12 @@ class LoxoneCloseCodeTest
     }
 
     @Test
-    @DisplayName( "4007 MINISERVER_UPDATING → LONG_PAUSE" )
+    @DisplayName( "4007 MINISERVER_UPDATING → OUT_OF_SERVICE cadence (back within minutes, not hours)" )
     void code4007()
     {
         assertThat( LoxoneCloseCode.from( 4007 ) ).isEqualTo( LoxoneCloseCode.MINISERVER_UPDATING );
         assertThat( LoxoneCloseCode.from( 4007 ).policy() )
-                .isEqualTo( LoxoneCloseCode.ReconnectPolicy.LONG_PAUSE );
+                .isEqualTo( LoxoneCloseCode.ReconnectPolicy.OUT_OF_SERVICE );
     }
 
     @Test
@@ -82,10 +82,21 @@ class LoxoneCloseCodeTest
     }
 
     @Test
-    @DisplayName( "RFC 6455 standard codes (1000, 1001, 1006, etc.) → STANDARD_OR_UNKNOWN + NORMAL" )
+    @DisplayName( "1006 CONNECTION_LOST (a connection that ended without a Close frame: the Miniserver went silent, or the connection was dropped) → NORMAL: at once, then the short backoff" )
+    void code1006()
+    {
+        LoxoneCloseCode lcc = LoxoneCloseCode.from( 1006 );
+        assertThat( lcc ).isEqualTo( LoxoneCloseCode.CONNECTION_LOST );
+        assertThat( lcc.code() ).isEqualTo( 1006 );
+        assertThat( lcc.policy() ).isEqualTo( LoxoneCloseCode.ReconnectPolicy.NORMAL );
+        assertThat( lcc.message() ).contains( "ended without a closure" );
+    }
+
+    @Test
+    @DisplayName( "the other RFC 6455 standard codes (1000, 1001, etc.) → STANDARD_OR_UNKNOWN + NORMAL" )
     void rfcStandardCodes()
     {
-        for ( int code : new int[]{ 1000, 1001, 1002, 1003, 1006, 1011 } )
+        for ( int code : new int[]{ 1000, 1001, 1002, 1003, 1005, 1011 } )
         {
             assertThat( LoxoneCloseCode.from( code ) ).isEqualTo( LoxoneCloseCode.STANDARD_OR_UNKNOWN );
         }

@@ -65,8 +65,12 @@ import jakarta.inject.Inject;
  *       hours of debugging that sharing them across the WebSocket reader, the
  *       MQTT callback, the keep-alive timer and the refresh-token timer
  *       would otherwise cause (random {@link BadPaddingException}s).</li>
- *   <li>{@link SecretKey} and {@link IvParameterSpec} are immutable session
- *       data — safe to cache.</li>
+ *   <li>The AES key and its IV belong to ONE connection: the orchestrator
+ *       calls {@link #renewSessionKey()} before opening each WebSocket (spec
+ *       §"Setting up a connection", steps 4-8: key, iv and salt are generated
+ *       per connection). The pair lives in one immutable {@link SessionKey}
+ *       published through a {@code volatile} field, so a cipher is always
+ *       initialised with a key and an IV that belong together.</li>
  *   <li>Salt rotation is read-modify-write (read current salt → maybe
  *       regenerate → format prefix). Serialised under {@code synchronized}
  *       on {@code this} to avoid two concurrent outbound commands embedding
@@ -93,11 +97,16 @@ public class LoxoneCryptoService
     @Inject
     LoxoneConfig                   config;
 
-    // ---------- immutable session state (set once at @PostConstruct) ----------
+    // ---------- set once at @PostConstruct ----------
 
     private SecureRandom    secureRandom;
-    private SecretKey       aesKey;
-    private IvParameterSpec ivSpec;
+
+    /** AES key + IV of the current connection — replaced as a whole by
+     *  {@link #renewSessionKey()}. */
+    private volatile SessionKey sessionKey;
+
+    /** The AES key and the IV that goes with it. Immutable. */
+    private record SessionKey( SecretKey key, IvParameterSpec iv ) {}
 
     private String          aesTransformation;          // e.g. "AES/CBC/PKCS5Padding"
     private String          rsaTransformation;          // e.g. "RSA/ECB/PKCS1Padding"
@@ -133,14 +142,12 @@ public class LoxoneCryptoService
         defaultDigestAlgorithm = config.miniserver().crypto().hashPassword().algo();
         defaultMacAlgorithm    = config.miniserver().crypto().hashUserPassword().algo();
 
-        // Generate session-scoped AES key + IV (the miniserver will learn them
-        // via the RSA-wrapped key exchange).
+        // First AES key + IV + salt. The orchestrator renews them before
+        // each connection; this initial set only guarantees the service is
+        // usable as soon as it is created.
         secureRandom = new SecureRandom();
-        aesKey       = generateAesKey();
-        ivSpec       = generateRandomIv();
-
-        // Initial salt.
-        currentSalt = generateNewSalt();
+        sessionKey   = new SessionKey( generateAesKey(), generateRandomIv() );
+        currentSalt  = generateNewSalt();
 
         // Pre-compile salt-prefix strip patterns. The prefixes themselves
         // are config-driven so this happens once at @PostConstruct.
@@ -193,6 +200,26 @@ public class LoxoneCryptoService
     }
 
     /**
+     * Generate a fresh AES key, IV and salt for the connection about to be
+     * opened. Called by the session orchestrator before each WebSocket
+     * connect, so that a key is never reused from one connection to the next
+     * (spec §"Setting up a connection": the key, the iv and the salt are
+     * generated after the WebSocket is opened, then handed to the Miniserver
+     * with {@code keyexchange}).
+     *
+     * <p>{@code synchronized} with {@link #wrapCommand}: the salt is replaced
+     * together with the key, so the first command of the new connection is a
+     * plain {@code salt/…} one — never a {@code nextSalt/…} that would refer
+     * to a salt the new connection has never seen.
+     */
+    public synchronized void renewSessionKey()
+    {
+        sessionKey  = new SessionKey( generateAesKey(), generateRandomIv() );
+        currentSalt = generateNewSalt();
+        LOG.debug("AES session key, IV and salt renewed for a new connection");
+    }
+
+    /**
      * Build the {@code keyexchange} payload: the AES key + IV (colon-separated,
      * hex-encoded) wrapped with the Miniserver's RSA public key, then Base64.
      * The result is sent as
@@ -201,7 +228,8 @@ public class LoxoneCryptoService
     public String wrappedSessionKey()
     {
         requirePublicKey();
-        String plain = HEX.formatHex(aesKey.getEncoded()) + ":" + HEX.formatHex(ivSpec.getIV());
+        SessionKey current = sessionKey;
+        String plain = HEX.formatHex(current.key().getEncoded()) + ":" + HEX.formatHex(current.iv().getIV());
         try
         {
             Cipher rsa = Cipher.getInstance(rsaTransformation);
@@ -455,8 +483,9 @@ public class LoxoneCryptoService
                                           InvalidAlgorithmParameterException,
                                           InvalidKeyException
     {
+        SessionKey current = sessionKey;
         Cipher c = Cipher.getInstance(aesTransformation);
-        c.init(mode, aesKey, ivSpec);
+        c.init(mode, current.key(), current.iv());
         return c;
     }
 

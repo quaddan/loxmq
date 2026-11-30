@@ -8,6 +8,8 @@ package com.quaddan.iot.loxmq.miniserver.session;
 import com.quaddan.iot.loxmq.config.LoxoneConfig;
 import com.quaddan.iot.loxmq.miniserver.message.MiniserverKeepAliveResponseEvent;
 import com.quaddan.iot.loxmq.transport.MqttMetrics;
+import com.quaddan.iot.loxmq.util.AppThreads;
+import com.quaddan.iot.loxmq.util.logging.LogText;
 import io.quarkus.runtime.Shutdown;
 import io.quarkus.runtime.Startup;
 import jakarta.annotation.PostConstruct;
@@ -28,8 +30,19 @@ import java.util.concurrent.atomic.AtomicReference;
 /**
  * Sends the periodic {@code keepalive} text command to the miniserver
  * once the session reaches {@code RUNNING}, and measures the request →
- * response round-trip time for use as a link-quality indicator
- * (V17.0 §"Detecting issues").
+ * response round-trip time, shown on the dashboard.
+ *
+ * <h3>What the keepalive is for — and what it is not for</h3>
+ * It tells the Miniserver that this client is still there: the Miniserver
+ * closes a connection on which the client sent nothing for five minutes.
+ * That is all. It does <b>not</b> decide whether the connection is alive:
+ * a Miniserver that vanishes (power cut, cable) is found out by the
+ * transport, which watches the line and ends the connection with close code
+ * 1006 after a few seconds of silence — see
+ * {@link MiniserverWebSocket#watchSilence}. (Up to version 1.2.1 this class
+ * counted the keepalives left unanswered and gave the connection up after
+ * three of them: three to four minutes during which the session looked
+ * established and commands were written into the void.)
  *
  * <h3>Why a scheduler is needed</h3>
  * Before this patch the binding had the response-detection plumbing
@@ -62,15 +75,21 @@ import java.util.concurrent.atomic.AtomicReference;
  *   <li><b>Start</b>: observes {@link MiniserverConnectedEvent} —
  *       session reached RUNNING. Schedules the first tick at
  *       {@code now + interval}.</li>
- *   <li><b>Dead-link detection → reconnect</b>: a keepalive send that
- *       throws ({@link MiniserverWebSocket#sendText(String)} on a closed
- *       socket), OR the missed-response watchdog firing
- *       ({@code keepaliveInterval × keepaliveMaxMissed} elapsed with no
- *       reply — the half-open-TCP case after a Miniserver reboot that left
- *       no RST), cancels the schedule and hands the dead link to
+ *   <li><b>A send that fails → reconnect</b>: a keepalive that cannot
+ *       even be written ({@link MiniserverWebSocket#sendText(String)} on a
+ *       closed socket) means the transport is broken: the schedule is
+ *       cancelled and the connection handed to
  *       {@link SessionOrchestrator#onConnectionDead(String)}, which tears
  *       the session down and schedules a reconnect. The next
- *       {@link MiniserverConnectedEvent} re-arms this scheduler.</li>
+ *       {@link MiniserverConnectedEvent} re-arms this scheduler. A keepalive
+ *       left unanswered changes nothing here.</li>
+ *   <li><b>Stop when the session ends</b>: {@code SessionOrchestrator}
+ *       cancels the schedule as soon as the session is lost or closed. As a
+ *       second line of defence a tick that finds the session not
+ *       {@code RUNNING} sends nothing and cancels itself — a
+ *       {@code keepalive} must never be sent on a connection whose handshake
+ *       is still in progress (the Miniserver's answer would be mistaken for
+ *       the reply to a handshake step).</li>
  *   <li><b>Stop on shutdown</b>: {@link Shutdown} cancels the
  *       schedule and shuts down the executor.</li>
  * </ul>
@@ -91,6 +110,8 @@ public class KeepAliveScheduler
     LoxoneConfig                                      config;
     @Inject
     MiniserverWebSocket                               webSocket;
+    @Inject
+    SessionTracker                                    tracker;
     /** {@link jakarta.enterprise.inject.Instance} indirection to break the
      *  eager-init cycle: {@code MqttMetrics} injects {@code this} (for a
      *  gauge supplier) and {@code this} pushes RTT samples back into
@@ -102,7 +123,7 @@ public class KeepAliveScheduler
     jakarta.enterprise.inject.Instance< MqttMetrics > metricsInstance;
 
     /** Lazy lookup (same cycle-avoidance rationale as {@link #metricsInstance}):
-     *  the watchdog / send-failure path hands a dead link back to the
+     *  a send that fails hands the broken connection back to the
      *  orchestrator so it can tear the session down and schedule a reconnect. */
     @Inject
     jakarta.enterprise.inject.Instance< SessionOrchestrator > orchestrator;
@@ -119,20 +140,11 @@ public class KeepAliveScheduler
     /** Wall-clock instant the most recent response landed. Pair with
      *  {@link #lastRttRef} for "RTT measured at …" displays. */
     private final AtomicReference< Instant >              lastResponseAtRef = new AtomicReference<>();
-    /** Wall-clock baseline for the missed-response watchdog: set when the
-     *  schedule is armed (session reached RUNNING) and treated as the last
-     *  proof of life until the first keepalive response lands. */
-    private final AtomicReference< Instant >              armedAtRef        = new AtomicReference<>();
 
     @PostConstruct
     void init()
     {
-        executor = Executors.newSingleThreadScheduledExecutor( r ->
-                                                               {
-                                                                   Thread t = new Thread( r, "loxone-keepalive" );
-                                                                   t.setDaemon( true );
-                                                                   return t;
-                                                               } );
+        executor = Executors.newSingleThreadScheduledExecutor( AppThreads.daemon( "loxone-keepalive" ) );
     }
 
     @Shutdown
@@ -156,19 +168,21 @@ public class KeepAliveScheduler
             LOG.info( "Keepalive disabled — interval is zero / negative" );
             return;
         }
-        // Cancel any leftover from a previous session before scheduling fresh.
-        cancel();
-        // Reaching RUNNING is itself proof of life — seed the watchdog
-        // baseline so it measures from here until the first response lands.
-        armedAtRef.set( Instant.now() );
-        LOG.infof( "KeepAlive scheduler ARMED — interval=%s, command=\"%s\"",
-                   interval, config.miniserver().cmd().keepalive() );
-        ScheduledFuture< ? > next = executor.scheduleAtFixedRate(
-                this::sendOne,
-                interval.toMillis(),
-                interval.toMillis(),
-                TimeUnit.MILLISECONDS );
-        pendingRef.set( next );
+        // "Cancel the previous schedule, install the new one" is one
+        // indivisible step (same monitor as cancel()): two notifications
+        // handled at the same time can never leave two schedules running.
+        synchronized ( this )
+        {
+            // Cancel any leftover from a previous session before scheduling fresh.
+            cancel();
+            LOG.infof( "KeepAlive scheduler ARMED — interval=%s, command=\"%s\"",
+                       interval, config.miniserver().cmd().keepalive() );
+            pendingRef.set( executor.scheduleAtFixedRate(
+                    this::sendOne,
+                    interval.toMillis(),
+                    interval.toMillis(),
+                    TimeUnit.MILLISECONDS ) );
+        }
     }
 
     /** Response landed → compute RTT, stash for later read. Observer fires
@@ -201,42 +215,48 @@ public class KeepAliveScheduler
                     ( Long ) rtt.toMillis(), event.arrivedAt() );
     }
 
-    /** One scheduler tick. First runs the missed-response watchdog, then
-     *  sends the {@code keepalive} text command and records the send instant
-     *  for RTT calculation. A dead link — detected either by the watchdog
-     *  (no response for {@code keepaliveInterval × keepaliveMaxMissed}) or by
-     *  a send that throws — is handed back to the orchestrator via
+    /** One scheduler tick: sends the {@code keepalive} text command and
+     *  records the send instant for RTT calculation. A send that throws — the
+     *  transport is broken — is handed back to the orchestrator via
      *  {@link SessionOrchestrator#onConnectionDead(String)}, which tears the
-     *  session down and schedules a reconnect. */
+     *  session down and schedules a reconnect.
+     *
+     *  <p>Nothing may escape from a tick: the executor drops a periodic task
+     *  for good the first time it throws, without a word. There would be no
+     *  keepalive any more while the session stays RUNNING, and the Miniserver
+     *  would close the connection after five minutes. Whatever happens in one
+     *  tick, the next one runs. */
     void sendOne()
     {
-        // ---- Missed-response watchdog -------------------------------------
-        // A half-open TCP connection (e.g. a Miniserver reboot that left no
-        // RST) never surfaces as onClose/onError: keepalive responses simply
-        // stop arriving while sends keep "succeeding" into a dead socket. If
-        // nothing has proven the link alive for keepaliveInterval ×
-        // keepaliveMaxMissed, declare it dead and reconnect.
-        var      ws       = config.miniserver().connection().ws();
-        Duration timeout  = ws.keepaliveInterval().multipliedBy( Math.max( 1, ws.keepaliveMaxMissed() ) );
-        // Proof of life = the MOST RECENT of (schedule armed, last response).
-        // armedAt is refreshed on every (re)connect; lastResponseAt can carry
-        // a STALE timestamp from the PREVIOUS session, so trusting it alone
-        // would false-trip the watchdog on the first tick after a reconnect
-        // (observed as a ~60 s reconnect loop). Take the max of the two.
-        Instant  lastResp = lastResponseAtRef.get();
-        Instant  armed    = armedAtRef.get();
-        Instant  since    = ( lastResp == null || ( armed != null && armed.isAfter( lastResp ) ) )
-                            ? armed : lastResp;
-        if ( since != null && Duration.between( since, Instant.now() ).compareTo( timeout ) > 0 )
+        try
         {
-            LOG.warnf( "No keepalive response for > %s (last proof of life %s) — declaring link dead",
-                       timeout, since );
+            tick();
+        }
+        catch ( Throwable unforeseen )
+        {
+            LOG.errorf( unforeseen, "KeepAlive tick failed unexpectedly — it runs again at the next interval" );
+        }
+    }
+
+    private void tick()
+    {
+        // ---- Only on an established session --------------------------------
+        // The orchestrator cancels this schedule when the session ends; this
+        // check covers the remaining window (a schedule armed by a late
+        // notification of a session that is already gone). Sending now would
+        // put a "keepalive" in the middle of the next handshake.
+        if ( tracker.state() != SessionState.RUNNING )
+        {
+            LOG.debugf( "KeepAlive tick while the session is %s — nothing sent, schedule cancelled", tracker.state() );
             cancel();
-            orchestrator.get().onConnectionDead( "keepalive timeout (no response for > " + timeout + ")" );
             return;
         }
 
-        // ---- Normal tick --------------------------------------------------
+        // ---- Send -----------------------------------------------------------
+        // Whether the previous keepalive was answered is not looked at: the
+        // transport watches the line (any data, any Pong) and ends a
+        // connection that went silent — in seconds, not in keepalive
+        // intervals.
         String  cmd = config.miniserver().cmd().keepalive();
         Instant now = Instant.now();
         try
@@ -247,10 +267,10 @@ public class KeepAliveScheduler
         }
         catch ( RuntimeException e )
         {
-            LOG.warnf( "KeepAlive send failed (%s) — link is down; tearing down for reconnect",
-                       e.getMessage() );
+            LOG.warnf( "KeepAlive send failed (%s) — the connection is broken; tearing down for reconnect",
+                       LogText.reason( e ) );
             cancel();
-            orchestrator.get().onConnectionDead( "keepalive send failed: " + e.getMessage() );
+            orchestrator.get().onConnectionDead( "keepalive send failed: " + LogText.reason( e ) );
         }
     }
 
@@ -258,7 +278,7 @@ public class KeepAliveScheduler
      *  on the boot side that need to tear down explicitly. Does NOT
      *  clear the last-measured RTT — the operator still sees the
      *  most recent value on the dashboard after a disconnect. */
-    public void cancel()
+    public synchronized void cancel()
     {
         ScheduledFuture< ? > old = pendingRef.getAndSet( null );
         if ( old != null )
@@ -281,7 +301,6 @@ public class KeepAliveScheduler
         lastSentAtRef.set( null );
         lastRttRef.set( null );
         lastResponseAtRef.set( null );
-        armedAtRef.set( null );
     }
 
     // -------------------------------------------------------------------------

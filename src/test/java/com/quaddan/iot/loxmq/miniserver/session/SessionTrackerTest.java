@@ -9,6 +9,11 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -74,16 +79,24 @@ class SessionTrackerTest
     {
         SessionTracker t = new SessionTracker();
 
+        // Warm-up. The very first transition of a JVM pays for the logger and
+        // the classes it loads: tens of milliseconds that are no part of a
+        // handshake, and that made the "quick" one below the longer of the
+        // two the day this test happened to run first.
+        t.transition( SessionState.CONNECTING );
+        t.transition( SessionState.RUNNING );
+        t.transition( SessionState.DISCONNECTED );
+
         // First handshake — quick.
         t.transition( SessionState.CONNECTING );
         Thread.sleep( 5 );
         t.transition( SessionState.RUNNING );
         Duration first = t.lastHandshakeDuration().orElseThrow();
 
-        // Disconnect + second handshake — longer.
+        // Disconnect + second handshake — clearly longer.
         t.transition( SessionState.DISCONNECTED );
         t.transition( SessionState.CONNECTING );
-        Thread.sleep( 25 );
+        Thread.sleep( 120 );
         t.transition( SessionState.RUNNING );
         Duration second = t.lastHandshakeDuration().orElseThrow();
 
@@ -121,5 +134,103 @@ class SessionTrackerTest
         // "last successful handshake took X ms" after a clean close.
         assertThat( t.connectedAt() ).isEmpty();
         assertThat( t.lastHandshakeDuration() ).isPresent();
+    }
+
+    @Test
+    @DisplayName( "lost(reason): DISCONNECTED, with why — kept until the next attempt starts" )
+    void lost_keepsTheReasonUntilTheNextAttempt()
+    {
+        SessionTracker t = new SessionTracker();
+        t.transition( SessionState.CONNECTING );
+        t.transition( SessionState.RUNNING );
+        assertThat( t.lastError() ).isEmpty();
+
+        t.lost( "nothing received from the Miniserver for 10.2 s (close code 1006)" );
+
+        assertThat( t.state() ).isEqualTo( SessionState.DISCONNECTED );
+        assertThat( t.lastError() ).hasValue( "nothing received from the Miniserver for 10.2 s (close code 1006)" );
+        assertThat( t.connectedAt() ).as( "no longer connected" ).isEmpty();
+
+        t.transition( SessionState.CONNECTING );
+        assertThat( t.lastError() ).as( "a new attempt starts with a clean slate" ).isEmpty();
+    }
+
+    @Test
+    @DisplayName( "two threads changing the state at the same time ⇒ the tracker never ends up with a mix of both transitions" )
+    void concurrentTransitions_neverLeaveAMix() throws Exception
+    {
+        // One thread establishes the session, the other loses it, at the very
+        // same moment — thousands of times. After each round the tracker must
+        // be entirely in one state or the other: RUNNING with its "connected
+        // at" and its token, or DISCONNECTED with neither. A "DISCONNECTED but
+        // connected since…" would be the two transitions interleaved.
+        Logger trackerLog    = Logger.getLogger( SessionTracker.class.getName() );
+        Level  previousLevel = trackerLog.getLevel();
+        trackerLog.setLevel( Level.WARNING );       // 2 lines per round otherwise
+        try
+        {
+            SessionTracker              t       = new SessionTracker();
+            MiniserverToken             token   = new MiniserverToken( "jwt", "key", 1L, 4, false );
+            int                         rounds  = 20_000;
+            CyclicBarrier               start   = new CyclicBarrier( 3 );
+            CyclicBarrier               done    = new CyclicBarrier( 3 );
+            AtomicReference< Throwable > failure = new AtomicReference<>();
+
+            Thread up = new Thread( () -> repeat( rounds, start, done, failure, () ->
+            {
+                t.setToken( token );
+                t.transition( SessionState.RUNNING );
+            } ), "tracker-up" );
+            Thread down = new Thread( () -> repeat( rounds, start, done, failure,
+                                                    () -> t.transition( SessionState.DISCONNECTED ) ), "tracker-down" );
+            up.setDaemon( true );
+            down.setDaemon( true );
+            up.start();
+            down.start();
+
+            for ( int round = 0; round < rounds; round++ )
+            {
+                start.await( 10, TimeUnit.SECONDS );
+                done.await( 10, TimeUnit.SECONDS );
+
+                SessionState state = t.state();
+                if ( state == SessionState.DISCONNECTED )
+                {
+                    assertThat( t.connectedAt() ).as( "round %d: DISCONNECTED must not be 'connected since'", round ).isEmpty();
+                }
+                else
+                {
+                    assertThat( state ).isEqualTo( SessionState.RUNNING );
+                    assertThat( t.connectedAt() ).as( "round %d: RUNNING must know since when", round ).isPresent();
+                }
+                // Back to a known starting point for the next round.
+                t.transition( SessionState.DISCONNECTED );
+            }
+            up.join( 5_000 );
+            down.join( 5_000 );
+            assertThat( failure.get() ).isNull();
+        }
+        finally
+        {
+            trackerLog.setLevel( previousLevel );
+        }
+    }
+
+    private static void repeat( int rounds, CyclicBarrier start, CyclicBarrier done,
+                                AtomicReference< Throwable > failure, Runnable action )
+    {
+        try
+        {
+            for ( int i = 0; i < rounds; i++ )
+            {
+                start.await( 10, TimeUnit.SECONDS );
+                action.run();
+                done.await( 10, TimeUnit.SECONDS );
+            }
+        }
+        catch ( Throwable e )
+        {
+            failure.compareAndSet( null, e );
+        }
     }
 }

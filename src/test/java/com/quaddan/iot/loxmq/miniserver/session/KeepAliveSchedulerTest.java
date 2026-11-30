@@ -59,17 +59,17 @@ class KeepAliveSchedulerTest
         public Map< String, String > getConfigOverrides()
         {
             // 50 ms — short enough for the suite to stay fast, long enough
-            // to keep CI flake at zero on a typical box. keepalive-max-missed
-            // pinned very high so the missed-response watchdog never trips
-            // during these scheduling/RTT tests (it has its own dedicated
-            // test — KeepAliveWatchdogTest).
-            return Map.of( "loxone.miniserver.connection.ws.keepalive-interval", "PT0.05S",
-                           "loxone.miniserver.connection.ws.keepalive-max-missed", "1000" );
+            // to keep CI flake at zero on a typical box.
+            return Map.of( "loxone.miniserver.connection.ws.keepalive-interval", "PT0.05S" );
         }
     }
 
     @Inject
     KeepAliveScheduler scheduler;
+
+    /** The keepalive only runs on an established session. */
+    @Inject
+    SessionTracker tracker;
 
     private RecordingWebSocket ws;
 
@@ -84,12 +84,14 @@ class KeepAliveSchedulerTest
         // only call cancel() (which preserves the last RTT for the
         // dashboard's last-known-good display).
         scheduler.resetStateForTests();
+        tracker.transition( SessionState.RUNNING );
     }
 
     @AfterEach
     void teardown()
     {
         scheduler.resetStateForTests();
+        tracker.transition( SessionState.DISCONNECTED );
     }
 
     @Test
@@ -154,6 +156,52 @@ class KeepAliveSchedulerTest
 
         waitFor( () -> !scheduler.isScheduled(), Duration.ofSeconds( 2 ) );
         assertThat( scheduler.isScheduled() ).isFalse();
+    }
+
+    @Test
+    @DisplayName( "two 'session established' notifications handled at the same time ⇒ a single schedule is left running" )
+    @Timeout( value = 20, unit = TimeUnit.SECONDS )
+    void concurrentArming_leavesASingleSchedule() throws Exception
+    {
+        // If "cancel the previous schedule, install the new one" could
+        // interleave, one schedule would be orphaned: still ticking, yet out
+        // of reach of cancel(). After a cancel() nothing must tick any more.
+        for ( int round = 0; round < 200; round++ )
+        {
+            java.util.concurrent.CountDownLatch start = new java.util.concurrent.CountDownLatch( 1 );
+            java.util.concurrent.CountDownLatch done  = new java.util.concurrent.CountDownLatch( 4 );
+            for ( int i = 0; i < 4; i++ )
+            {
+                Thread t = new Thread( () ->
+                {
+                    try
+                    {
+                        start.await();
+                        scheduler.onMiniserverConnected( fakeConnectedEvent() );
+                    }
+                    catch ( InterruptedException e )
+                    {
+                        Thread.currentThread().interrupt();
+                    }
+                    finally
+                    {
+                        done.countDown();
+                    }
+                } );
+                t.setDaemon( true );
+                t.start();
+            }
+            start.countDown();
+            assertThat( done.await( 5, TimeUnit.SECONDS ) ).isTrue();
+            scheduler.cancel();
+        }
+
+        // Everything was cancelled: after a few intervals (50 ms each) no
+        // keepalive may be sent any more.
+        Thread.sleep( 120 );
+        int sentOnceQuiet = ws.sent.size();
+        Thread.sleep( 300 );
+        assertThat( ws.sent ).as( "an orphaned schedule would still be sending" ).hasSize( sentOnceQuiet );
     }
 
     // -------------------------------------------------------------------------

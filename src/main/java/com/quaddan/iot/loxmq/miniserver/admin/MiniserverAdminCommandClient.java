@@ -11,9 +11,11 @@ import com.quaddan.iot.loxmq.config.LoxoneConfig;
 import com.quaddan.iot.loxmq.miniserver.crypto.LoxoneCryptoService;
 import com.quaddan.iot.loxmq.miniserver.http.LoxoneJsonParser;
 import com.quaddan.iot.loxmq.miniserver.http.MiniserverHttpClient;
+import com.quaddan.iot.loxmq.miniserver.http.UrlPath;
 import com.quaddan.iot.loxmq.miniserver.session.MiniserverToken;
 import com.quaddan.iot.loxmq.miniserver.session.SessionState;
 import com.quaddan.iot.loxmq.miniserver.session.SessionTracker;
+import com.quaddan.iot.loxmq.util.logging.LogText;
 import jakarta.annotation.PostConstruct;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
@@ -193,21 +195,24 @@ public class MiniserverAdminCommandClient
     {
         if ( fullPath == null || !fullPath.startsWith( "jdev/" ) )
         {
-            throw new IllegalArgumentException( "fullPath must start with 'jdev/' — got: " + fullPath );
+            throw new IllegalArgumentException( "fullPath must start with 'jdev/' — got: " + UrlPath.forLog( fullPath ) );
         }
+        // What a log or an error message may show of the command: its
+        // arguments can be a code or the hash of a password.
+        String shown = UrlPath.forLog( fullPath );
         SessionState state = tracker.state();
         if ( state != SessionState.RUNNING )
         {
             throw new IllegalStateException(
                     "Admin command rejected — session is " + state + " (not RUNNING). "
-                    + "Path: " + fullPath );
+                    + "Path: " + shown );
         }
         Optional< MiniserverToken > tokenOpt = tracker.token();
         if ( tokenOpt.isEmpty() )
         {
             throw new IllegalStateException(
                     "Admin command rejected — session RUNNING but no token cached. "
-                    + "Path: " + fullPath );
+                    + "Path: " + shown );
         }
 
         MiniserverToken token       = tokenOpt.get();
@@ -222,7 +227,7 @@ public class MiniserverAdminCommandClient
         // indefinitely if throughput drops for another reason. The
         // timeout comes from config (default 30s).
         Duration waitTimeout = config.miniserver().connection().http().adminWaitTimeout();
-        boolean  acquired    = tryAcquireSlot( waitTimeout, fullPath );
+        boolean  acquired    = tryAcquireSlot( waitTimeout, shown );
         if ( !acquired )
         {
             // All slots have been busy for ≥ waitTimeout seconds. The
@@ -275,14 +280,14 @@ public class MiniserverAdminCommandClient
                     // retry naturally redoes a fresh fetchHashKey
                     // (single-use nonce on the Miniserver side).
                     LOG.warnf( "Admin command %s attempt %d failed (%s) — retrying once with fresh autht",
-                               fullPath, attempt, e.getMessage() );
+                               shown, attempt, LogText.reason( e ) );
                 }
             }
             // Unreachable: the loop either returns from doAuthtAndFetch or
             // re-throws on the 2nd attempt. Defensive throw for compiler.
             throw firstFailure != null
                   ? firstFailure
-                  : new AdminCommandException( "Unexpected retry loop exit for " + fullPath );
+                  : new AdminCommandException( "Unexpected retry loop exit for " + shown );
         }
         finally
         {
@@ -298,7 +303,7 @@ public class MiniserverAdminCommandClient
     /** Acquire a Semaphore slot with timeout. If the queue wasn't empty
      *  (i.e. {@link Semaphore#availablePermits()} = 0 at the time of
      *  the call), increment the contention counter for observability. */
-    private boolean tryAcquireSlot( Duration waitTimeout, String fullPath )
+    private boolean tryAcquireSlot( Duration waitTimeout, String shown )
     {
         boolean immediate = concurrencyLimit.tryAcquire();
         if ( immediate )
@@ -310,7 +315,7 @@ public class MiniserverAdminCommandClient
         // here, not a failure).
         waitedCount.incrementAndGet();
         LOG.debugf( "Admin slot busy, waiting up to %s for %s (queue length ~%d)",
-                    waitTimeout, fullPath, concurrencyLimit.getQueueLength() );
+                    waitTimeout, shown, concurrencyLimit.getQueueLength() );
         try
         {
             return concurrencyLimit.tryAcquire( waitTimeout.toMillis(), TimeUnit.MILLISECONDS );
@@ -321,7 +326,7 @@ public class MiniserverAdminCommandClient
             // Rare case: the Quarkus thread was interrupted while
             // waiting. Do NOT silently acquire the permit → fail the call.
             throw new AdminCommandException(
-                    "Interrupted while waiting for admin slot (" + fullPath + ")" );
+                    "Interrupted while waiting for admin slot (" + shown + ")" );
         }
     }
 
@@ -336,6 +341,8 @@ public class MiniserverAdminCommandClient
      */
     private JsonNode doAuthtAndFetch( String fullPath, String userDecoded, MiniserverToken token )
     {
+        String shown = UrlPath.forLog( fullPath );
+
         // The HMAC key for `autht` comes from /jdev/sys/getkey/{user}
         // (separate HTTP GET), NOT from the `key` field of the JWT.
         // SYSTEMATIC refetch on each admin command — the key is a
@@ -353,18 +360,16 @@ public class MiniserverAdminCommandClient
             // surface bar shows what actually failed. The full
             // stacktrace is logged at WARN for the operator to grab
             // from application.log if needed.
-            String detail = e.getMessage() != null && !e.getMessage().isBlank()
-                            ? " — " + e.getMessage()
-                            : " (" + e.getClass().getSimpleName() + ")";
-            LOG.warnf( e, "autht computation failed for %s (user=%s)", fullPath, userDecoded );
+            String detail = " — " + LogText.reason( e );
+            LOG.warnf( e, "autht computation failed for %s (user=%s)", shown, userDecoded );
             throw new AdminCommandException(
-                    "Failed to compute autht hash for " + fullPath + detail, e );
+                    "Failed to compute autht hash for " + shown + detail, e );
         }
 
         String responseBody;
         try
         {
-            LOG.debugf( "→ admin HTTP: %s (user=%s)", fullPath, userDecoded );
+            LOG.debugf( "→ admin HTTP: %s (user=%s)", shown, userDecoded );
             responseBody = httpClient.sendAuthenticatedAdminGet( fullPath, userDecoded, authtHex );
         }
         catch ( RuntimeException e )
@@ -373,7 +378,7 @@ public class MiniserverAdminCommandClient
             // hierarchy so REST handlers can render them uniformly. The
             // underlying InvalidLoxoneResponseException carries the HTTP
             // status + URL in its message.
-            String msg = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+            String msg = LogText.reason( e );
             if ( msg.contains( "HTTP 401" ) || msg.contains( "HTTP 403" ) )
             {
                 // 401 here = the Miniserver couldn't verify our autht hash
@@ -384,13 +389,13 @@ public class MiniserverAdminCommandClient
                 // but skip 403 (permission won't change on retry).
                 String code = msg.contains( "401" ) ? "401" : "403";
                 throw new AdminCommandException(
-                        AdminCommandResponses.decorateCodeError( code, fullPath, "" ), e );
+                        AdminCommandResponses.decorateCodeError( code, shown, "" ), e );
             }
             // Include the cause's message — a bare "HTTPS GET failed
             // for X" gives no hint at the underlying network / parse
             // error.
-            LOG.warnf( e, "HTTPS GET failed for %s", fullPath );
-            throw new AdminCommandException( "HTTPS GET failed for " + fullPath + " — " + msg, e );
+            LOG.warnf( e, "HTTPS GET failed for %s", shown );
+            throw new AdminCommandException( "HTTPS GET failed for " + shown + " — " + msg, e );
         }
 
         try
@@ -403,17 +408,17 @@ public class MiniserverAdminCommandClient
                 // root without the LL envelope. Fall back to root in that
                 // case — caller's unwrapValue will navigate via
                 // ll.path("value") which would just be missing.
-                LOG.debugf( "← admin HTTP reply has no LL envelope for %s — using root", fullPath );
+                LOG.debugf( "← admin HTTP reply has no LL envelope for %s — using root", shown );
                 return root;
             }
             LOG.debugf( "← admin HTTP reply OK for %s (Code=%s)",
-                        fullPath, ll.path( "Code" ).asText( "" ) );
+                        shown, ll.path( "Code" ).asText( "" ) );
             return ll;
         }
         catch ( Exception e )
         {
             throw new AdminCommandException(
-                    "Could not parse admin reply for " + fullPath
+                    "Could not parse admin reply for " + shown
                     + " (body length=" + responseBody.length() + ")", e );
         }
     }
@@ -449,7 +454,7 @@ public class MiniserverAdminCommandClient
      */
     static boolean isRetryable( AdminCommandException e )
     {
-        String msg = e.getMessage();
+        String msg = LogText.reason( e );
         if ( msg == null )
         { return false; }
         if ( msg.startsWith( "Failed to compute autht hash" ) )

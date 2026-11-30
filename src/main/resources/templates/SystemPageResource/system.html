@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en" data-i18n-page-title="system.pageTitle">
+<html lang="en" data-i18n-page-title="system.pageTitle" data-default-theme="{defaultTheme}">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -7,6 +7,8 @@
     <link rel="icon" type="image/svg+xml" href="/favicon.svg">
     <!-- i18n FR/EN/DE. -->
     <script src="/js/i18n.js?v={cacheBust}"></script>
+    <link rel="stylesheet" href="/css/theme.css?v={cacheBust}">
+    <script src="/js/theme.js?v={cacheBust}"></script>
     <style>
         :root {
             --bg: #0e1116; --bg-panel: #161b22; --bg-panel-hover: #1c232b;
@@ -30,14 +32,14 @@
                             border: 1px solid transparent; border-radius: 4px; font-size: 0.85rem;
                             text-transform: uppercase; letter-spacing: 0.05em; }
         header nav.tabs a:hover { color: var(--fg); background: var(--bg-panel-hover); }
-        header nav.tabs a.active { color: var(--accent); border-color: var(--accent); }
+        header nav.tabs a.active { color: var(--accent-ink); border-color: var(--accent-ink); }
         header .lang-switcher {
             background-color: var(--bg); color: var(--fg);
             background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%238b949e' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='12' r='10'/%3E%3Cline x1='2' y1='12' x2='22' y2='12'/%3E%3Cpath d='M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z'/%3E%3C/svg%3E");
             background-repeat: no-repeat; background-position: 0.55rem center; background-size: 0.85rem 0.85rem;
             border: 1px solid var(--border); border-radius: 4px; padding: 0.35rem 0.5rem 0.35rem 1.9rem;
             font-family: inherit; font-size: 0.8rem; cursor: pointer; }
-        header .lang-switcher:hover { border-color: var(--accent); }
+        header .lang-switcher:hover { border-color: var(--accent-ink); }
         main { padding: 2rem; max-width: 900px; margin: 0 auto; }
         .panel { background: var(--bg-panel); border: 1px solid var(--border); border-radius: 8px; padding: 1.5rem; }
         .panel h2 { margin: 0 0 0.5rem; font-size: 1.1rem; font-weight: 600; }
@@ -64,14 +66,14 @@
                        color: var(--fg-dim); margin: 0; }
         button.btn-save { background: var(--accent-up); border-color: var(--accent-up); color: #000;
                           padding: 0.3rem 0.9rem; font-size: 0.78rem; }
-        pre.result { background: #0a0d12; border: 1px solid var(--border); border-radius: 4px;
-                     color: var(--fg); font-family: var(--mono); font-size: 0.8rem; padding: 1rem; margin: 0;
+        pre.result { background: var(--bg-code); border: 1px solid var(--border); border-radius: 4px;
+                     color: var(--fg-code); font-family: var(--mono); font-size: 0.8rem; padding: 1rem; margin: 0;
                      max-height: 50vh; overflow: auto; white-space: pre-wrap; word-break: break-all; }
         pre.result.err { border-color: var(--accent-down); color: var(--accent-down); }
     </style>
-    <link rel="stylesheet" href="/css/mobile.css?v=8">
+    <link rel="stylesheet" href="/css/mobile.css?v={cacheBust}">
     <!-- Shared button hover/focus/press feedback — loaded last so it wins. -->
-    <link rel="stylesheet" href="/css/button-fx.css?v=1">
+    <link rel="stylesheet" href="/css/button-fx.css?v={cacheBust}">
 </head>
 <body>
     <header>
@@ -88,6 +90,7 @@
             <a href="/logs"      data-i18n="nav.logs">Logs</a>
             <a href="/system"    data-i18n="nav.system" class="active">System</a>
         </nav>
+        <button id="theme-toggle" class="theme-toggle" type="button" data-i18n-attr="title:theme.toggle" aria-label="Theme">☀️</button>
         <select class="lang-switcher" data-i18n-switcher data-i18n-attr="title:lang.label">
             <option value="fr">Français</option>
             <option value="en">English</option>
@@ -105,7 +108,7 @@
             </label>
             <div class="cmd-meta" id="cmd-meta"></div>
 
-            <label id="param-field" style="display:none"><span id="param-label">Parameter</span>
+            <label id="param-field" style="display:none"><span id="param-label" data-i18n="system.field.parameter">Parameter</span>
                 <input type="text" id="cmd-param">
             </label>
 
@@ -160,7 +163,7 @@
                     });
                     onSelect();
                 })
-                .catch(function (e) { result.textContent = 'Failed to load command catalogue: ' + e; });
+                .catch(function (e) { result.textContent = t('system.error.catalogue', { error: String(e) }); });
 
             function badge(type) {
                 var key = type === 'ro' ? 'system.badge.ro'
@@ -176,7 +179,7 @@
                 meta.innerHTML = '<span class="path">' + c.cmd + '</span> ' + badge(c.type || 'ro');
                 if (c.param) {
                     paramFld.style.display = '';
-                    paramLbl.textContent = (c.param.label && (c.param.label[LANG] || c.param.label.en)) || 'Parameter';
+                    paramLbl.textContent = (c.param.label && (c.param.label[LANG] || c.param.label.en)) || t('system.field.parameter');
                     paramInp.placeholder = c.param.placeholder || '';
                     paramInp.value = '';
                 } else {

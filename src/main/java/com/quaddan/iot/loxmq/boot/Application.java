@@ -12,6 +12,7 @@ import com.quaddan.iot.loxmq.miniserver.connection.ConnectionModeResolver;
 import com.quaddan.iot.loxmq.miniserver.connection.EndpointResolver;
 import com.quaddan.iot.loxmq.miniserver.session.SessionException;
 import com.quaddan.iot.loxmq.miniserver.session.SessionOrchestrator;
+import com.quaddan.iot.loxmq.util.logging.LogText;
 import io.quarkus.runtime.ShutdownEvent;
 import io.quarkus.runtime.StartupEvent;
 import jakarta.enterprise.context.ApplicationScoped;
@@ -19,6 +20,8 @@ import jakarta.enterprise.event.Observes;
 import jakarta.inject.Inject;
 import org.eclipse.microprofile.config.inject.ConfigProperty;
 import org.jboss.logging.Logger;
+
+import java.util.Set;
 
 /**
  * Application entry-point CDI bean.
@@ -77,10 +80,59 @@ public class Application
     @ConfigProperty( name = "quarkus.http.ssl-port", defaultValue = "8443" )
     int httpsPort;
 
+    /** The profiles loxmq ships settings for. */
+    private static final Set< String > OWN_PROFILES = Set.of( "dev", "staging", "prod", "test" );
+
+    /**
+     * The warning to write when none of the active profiles is one of
+     * loxmq's own, or {@code null} when there is nothing to say.
+     *
+     * <p>Quarkus accepts any profile name. What follows depends on the kind
+     * of program:
+     * <ul>
+     *   <li>the <b>Java version</b> says nothing when no settings exist for
+     *       the name, and runs without the settings of {@code staging} or
+     *       {@code prod} — no redirect to HTTPS, another broker port… — as
+     *       if it had started normally;</li>
+     *   <li>the <b>native program</b> has the settings of the profile files
+     *       fixed when it is built: it keeps those of the profile it was
+     *       built with, whatever name is given at start (Quarkus warns that
+     *       the two names differ).</li>
+     * </ul>
+     * Either way the name is a mistake. The usual causes are a typo in
+     * {@code QUARKUS_PROFILE} ({@code production}) and, in a file read by
+     * systemd, a comment after the value, which becomes part of the value.
+     * A list of profiles is fine as long as it names one of ours
+     * ({@code prod,site}).
+     */
+    static String unknownProfileWarning( String activeProfile )
+    {
+        if ( activeProfile == null || activeProfile.isBlank() )
+        {
+            return null;
+        }
+        for ( String profile : activeProfile.split( "," ) )
+        {
+            if ( OWN_PROFILES.contains( profile.trim() ) )
+            {
+                return null;
+            }
+        }
+        return "Profile \"" + activeProfile + "\" is not one of loxmq's profiles (dev, staging, prod). The Java "
+               + "version then runs without the settings of staging or prod; the native program keeps the settings "
+               + "of the profile it was built with. Check QUARKUS_PROFILE — in a file read by systemd, a comment "
+               + "after the value becomes part of the value.";
+    }
+
     void onStart( @Observes StartupEvent event )
     {
         LOG.infof( "==================== %s %s started (profile=%s) ====================",
                    applicationName, applicationVersion, activeProfile );
+        String profileWarning = unknownProfileWarning( activeProfile );
+        if ( profileWarning != null )
+        {
+            LOG.warn( profileWarning );
+        }
 
         LOG.infof( "Management UI    ⇨ https://%s:%d/  (or http://%s:%d/ if insecure-requests=enabled)",
                    resolvePublicHost(), httpsPort, resolvePublicHost(), httpPort );
@@ -127,16 +179,16 @@ public class Application
             try
             {
                 bootstrap.run();
-                session.connectAndWait( 30 );
+                session.connectAndWait( session.handshakeWaitSeconds() );
                 LOG.info( "Auto-connect → session RUNNING" );
             }
             catch ( BootstrapException e )
             {
-                LOG.warnf( "Auto-connect: bootstrap failed (%s). Manual recovery: POST /api/v1/bootstrap once the miniserver is reachable.", e.getMessage() );
+                LOG.warnf( "Auto-connect: bootstrap failed (%s). Manual recovery: POST /api/v1/bootstrap once the miniserver is reachable.", LogText.reason( e ) );
             }
             catch ( SessionException e )
             {
-                LOG.warnf( "Auto-connect: handshake failed (%s). The reconnect scheduler will keep retrying (see loxone.miniserver.reconnect.*).", e.getMessage() );
+                LOG.warnf( "Auto-connect: handshake failed (%s). The reconnect scheduler will keep retrying (see loxone.miniserver.reconnect.*).", LogText.reason( e ) );
             }
             catch ( RuntimeException e )
             {

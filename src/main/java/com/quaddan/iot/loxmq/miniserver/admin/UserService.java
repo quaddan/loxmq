@@ -5,13 +5,12 @@
 
 package com.quaddan.iot.loxmq.miniserver.admin;
 
+import com.quaddan.iot.loxmq.miniserver.http.UrlPath;
 import com.fasterxml.jackson.databind.JsonNode;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
 
-import java.net.URLEncoder;
-import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -84,10 +83,7 @@ public class UserService
      */
     public UserDetail getUser( String uuid )
     {
-        if ( uuid == null || uuid.length() < 30 )
-        {
-            throw new IllegalArgumentException( "UUID looks malformed: " + uuid );
-        }
+        AdminInput.requireUuid( uuid );
         JsonNode ll = adminClient.sendAndAwait( "getuser/" + uuid, DEFAULT_TIMEOUT );
         AdminCommandResponses.requireOk( ll, "getuser/" + uuid );
         // Transparent re-parse if `value` is JSON-encoded.
@@ -313,7 +309,7 @@ public class UserService
         {
             throw new IllegalArgumentException( "userid is too long (≤ 200 chars expected)" );
         }
-        String   cmd = "checkuserid/" + URLEncoder.encode( userid, StandardCharsets.UTF_8 );
+        String   cmd = "checkuserid/" + UrlPath.component( userid );
         JsonNode ll  = adminClient.sendAndAwait( cmd, DEFAULT_TIMEOUT );
         AdminCommandResponses.requireOk( ll, cmd );
         JsonNode v = adminClient.unwrapValue( ll );
@@ -345,10 +341,7 @@ public class UserService
      */
     public Map< String, Object > getControlPermissions( String uuid )
     {
-        if ( uuid == null || uuid.length() < 30 )
-        {
-            throw new IllegalArgumentException( "UUID looks malformed: " + uuid );
-        }
+        AdminInput.requireUuid( uuid );
         JsonNode ll = adminClient.sendAndAwait( "getcontrolpermissions/" + uuid, DEFAULT_TIMEOUT );
         AdminCommandResponses.requireOk( ll, "getcontrolpermissions/" + uuid );
         JsonNode v = adminClient.unwrapValue( ll );

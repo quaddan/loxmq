@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en" data-i18n-page-title="dashboard.pageTitle">
+<html lang="en" data-i18n-page-title="dashboard.pageTitle" data-default-theme="{defaultTheme}">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -7,10 +7,8 @@
     <link rel="icon" type="image/svg+xml" href="/favicon.svg">
     <!-- i18n FR/EN/DE. -->
     <script src="/js/i18n.js?v={cacheBust}"></script>
-    <!-- HTMX for live state polling -->
-    <script src="https://unpkg.com/htmx.org@2.0.4"
-            integrity="sha384-HGfztofotfshcF7+8n44JQL2oJmowVChPTg48S+jvZoztPfvwD79OC/LTtG6dMp+"
-            crossorigin="anonymous"></script>
+    <link rel="stylesheet" href="/css/theme.css?v={cacheBust}">
+    <script src="/js/theme.js?v={cacheBust}"></script>
     <style>
         :root {
             --bg: #0e1116;
@@ -103,8 +101,8 @@
             background: var(--bg-panel-hover);
         }
         header nav.tabs a.active {
-            color: var(--accent);
-            border-color: var(--accent);
+            color: var(--accent-ink);
+            border-color: var(--accent-ink);
         }
         /* i18n language combobox. */
         header .lang-switcher {
@@ -120,7 +118,7 @@
             padding: 0.35rem 0.5rem 0.35rem 1.9rem; font-family: inherit;
             font-size: 0.8rem; cursor: pointer;
         }
-        header .lang-switcher:hover { border-color: var(--accent); }
+        header .lang-switcher:hover { border-color: var(--accent-ink); }
         .panel {
             background: var(--bg-panel);
             border: 1px solid var(--border);
@@ -234,7 +232,7 @@
         button.btn-primary {
             background: var(--accent);
             color: #000;
-            border-color: var(--accent);
+            border-color: var(--accent-ink);
             font-weight: 600;
         }
         /* Neutral action buttons default to the accent blue — consistent with
@@ -297,11 +295,11 @@
             flex-wrap: wrap;
         }
         footer nav.footer-links { color: var(--fg-dim); }
-        a { color: var(--accent); }
+        a { color: var(--accent-ink); }
     </style>
     <!-- Shared responsive overrides — must load AFTER the inline <style> above
          so its mobile rules win by source order. See css/mobile.css. -->
-    <link rel="stylesheet" href="/css/mobile.css?v=8">
+    <link rel="stylesheet" href="/css/mobile.css?v={cacheBust}">
 </head>
 <body>
     <header>
@@ -322,6 +320,7 @@
             <a href="/system"    data-i18n="nav.system">System</a>
         </nav>
         <!-- Language combobox. -->
+        <button id="theme-toggle" class="theme-toggle" type="button" data-i18n-attr="title:theme.toggle" aria-label="Theme">☀️</button>
         <select class="lang-switcher" data-i18n-switcher data-i18n-attr="title:lang.label">
             <option value="fr">Français</option>
             <option value="en">English</option>
@@ -383,35 +382,27 @@
                      it calls the atomic POST /api/v1/connect-with-bootstrap
                      which chains bootstrap + connect in one operator gesture. -->
                 <div class="btn-pair">
-                    <form hx-post="/api/v1/connect-with-bootstrap"
-                          hx-target="#action-feedback"
-                          hx-swap="innerHTML">
+                    <form data-post="/api/v1/connect-with-bootstrap">
                         <button type="submit" class="btn-connect" data-i18n="dashboard.btn.connect">Connect to Miniserver</button>
                     </form>
-                    <form hx-post="/api/v1/disconnect"
-                          hx-target="#action-feedback"
-                          hx-swap="innerHTML">
+                    <form data-post="/api/v1/disconnect">
                         <button type="submit" class="btn-disconnect" data-i18n="dashboard.btn.disconnect">Disconnect from Miniserver</button>
                     </form>
                 </div>
                 <!-- Force reconnect + Reboot side by side (btn-pair). Reboot is
                      destructive — restarts the whole Miniserver (~30–60 s
                      downtime; the WS session drops and ReconnectScheduler
-                     recovers it). hx-confirm gates it behind a browser confirm()
+                     recovers it). data-confirm gates it behind a browser confirm()
                      dialog (English fallback, localized via data-i18n-attr).
                      Dark red (btn-reboot) — the most destructive action.
                      POSTs jdev/sps/restart via /api/v1/reboot. -->
                 <div class="btn-pair">
-                    <form hx-post="/api/v1/reconnect"
-                          hx-target="#action-feedback"
-                          hx-swap="innerHTML">
+                    <form data-post="/api/v1/reconnect">
                         <button type="submit" data-i18n="dashboard.btn.reconnect">Force reconnect</button>
                     </form>
-                    <form hx-post="/api/v1/reboot"
-                          hx-target="#action-feedback"
-                          hx-swap="innerHTML"
-                          hx-confirm="Reboot the Miniserver? All connections will drop for ~30–60 s while it restarts."
-                          data-i18n-attr="hx-confirm:dashboard.btn.rebootConfirm">
+                    <form data-post="/api/v1/reboot"
+                          data-confirm="Reboot the Miniserver? All connections will drop for ~30–60 s while it restarts."
+                          data-i18n-attr="data-confirm:dashboard.btn.rebootConfirm">
                         <button type="submit" class="btn-reboot" data-i18n="dashboard.btn.reboot">Reboot Miniserver</button>
                     </form>
                 </div>
@@ -461,14 +452,10 @@
                      .panel.actions afterRequest handler reloads so the Version /
                      SD card rows above refresh with the fresh result. -->
                 <div class="btn-pair">
-                    <form hx-post="/api/v1/firmware/check"
-                          hx-target="#action-feedback"
-                          hx-swap="innerHTML">
+                    <form data-post="/api/v1/firmware/check">
                         <button type="submit" data-i18n="dashboard.btn.firmwareCheck">Check firmware</button>
                     </form>
-                    <form hx-post="/api/v1/sdcard/test"
-                          hx-target="#action-feedback"
-                          hx-swap="innerHTML">
+                    <form data-post="/api/v1/sdcard/test">
                         <button type="submit" data-i18n="dashboard.btn.sdcardTest">Run SD-card test</button>
                     </form>
                 </div>
@@ -513,14 +500,10 @@
 
                 <!-- Connect / Disconnect side by side. -->
                 <div class="btn-pair">
-                    <form hx-post="/api/v1/transport/connect"
-                          hx-target="#action-feedback"
-                          hx-swap="innerHTML">
+                    <form data-post="/api/v1/transport/connect">
                         <button type="submit" class="btn-connect" data-i18n="dashboard.btn.connectMqtt">Connect to MQTT broker</button>
                     </form>
-                    <form hx-post="/api/v1/transport/disconnect"
-                          hx-target="#action-feedback"
-                          hx-swap="innerHTML">
+                    <form data-post="/api/v1/transport/disconnect">
                         <button type="submit" class="btn-disconnect" data-i18n="dashboard.btn.disconnectMqtt">Disconnect from MQTT broker</button>
                     </form>
                 </div>
@@ -594,14 +577,10 @@
                 <hr>
 
                 <div class="btn-pair">
-                    <form hx-post="/api/v1/token/refresh"
-                          hx-target="#action-feedback"
-                          hx-swap="innerHTML">
+                    <form data-post="/api/v1/token/refresh">
                         <button type="submit"{#if !tokenPresent} disabled{/if} data-i18n="dashboard.btn.refreshToken">Refresh token</button>
                     </form>
-                    <form hx-post="/api/v1/token/kill"
-                          hx-target="#action-feedback"
-                          hx-swap="innerHTML">
+                    <form data-post="/api/v1/token/kill">
                         <button type="submit" class="btn-disconnect"{#if !tokenPresent} disabled{/if} data-i18n="dashboard.btn.killToken">Kill token</button>
                     </form>
                 </div>
@@ -611,11 +590,11 @@
 
 
         <!-- Action feedback: full-width at the bottom (grid-column 1/-1).
-             Shows the JSON payload of the last HTMX action. -->
+             Shows the answer of the last action. -->
         <section class="panel" style="grid-column: 1 / -1;">
-            <h2 data-i18n="dashboard.panel.metrics">Action feedback</h2>
+            <h2 data-i18n="dashboard.panel.lastAction">Answer of the last action</h2>
             <pre id="action-feedback" style="margin: 0; color: var(--fg-dim);"></pre>
-            <div id="action-refresh-marker" style="display: none; margin-top: 0.5rem; color: var(--accent); font-style: italic;"></div>
+            <div id="action-refresh-marker" style="display: none; margin-top: 0.5rem; color: var(--accent-ink); font-style: italic;"></div>
         </section>
         </section><!-- /#panel-dashboard -->
     </main>
@@ -635,34 +614,63 @@
     </footer>
 
     <!--
-      Auto-refresh after a successful action.
+      Action buttons.
 
-      Each action form in the .panel.actions block POSTs through HTMX and
-      swaps the API response into #action-feedback. The panels above
-      (Miniserver / Identity / Broker) are server-rendered
-      from /api/v1/state — they stay stale until the operator F5s.
+      Each action is a <form data-post="/api/v1/…"> holding one button. The
+      handler below sends the POST itself (plain fetch: no library, nothing
+      loaded from outside loxmq) and writes the answer into #action-feedback.
 
-      Hook: any htmx:afterRequest whose source form lives inside
-      .panel.actions schedules a full page reload 1.2s later, so the
-      operator sees the API response briefly (success or error JSON)
-      and then the dashboard re-renders with fresh state.
+      Success: the panels above are rendered by the server, so the page is
+      reloaded 1.2 s later — long enough to read the answer.
 
-      Failure path (request did NOT succeed): we deliberately DON'T
-      reload — the error text in #action-feedback is what the operator
-      needs to read, and reloading would race away from it.
+      Failure (HTTP error, or no answer at all): the reason stays in
+      #action-feedback and the page is NOT reloaded — reloading would race
+      away from it. The button is released so the operator can try again.
+
+      A form with data-confirm asks for a confirmation first (Reboot).
     -->
     <script>
         (function () {
             var REFRESH_DELAY_MS = 1200;
-            document.body.addEventListener('htmx:afterRequest', function (evt) {
-                var source = evt.detail && evt.detail.elt;
-                if (!source || !source.closest('.panel.actions')) return;
-                if (!evt.detail.successful) return; // leave failure visible
+            var feedback = document.getElementById('action-feedback');
+            var marker   = document.getElementById('action-refresh-marker');
 
-                var marker = document.getElementById('action-refresh-marker');
-                marker.textContent = 'Refreshing dashboard in ' + (REFRESH_DELAY_MS / 1000) + 's…';
-                marker.style.display = 'block';
-                window.setTimeout(function () { window.location.reload(); }, REFRESH_DELAY_MS);
+            document.addEventListener('submit', function (evt) {
+                var form = evt.target;
+                var url  = form && form.getAttribute ? form.getAttribute('data-post') : null;
+                if (!url) return;               // not one of the action forms
+                evt.preventDefault();           // the browser must never submit the form itself
+
+                var question = form.getAttribute('data-confirm');
+                if (question && !window.confirm(question)) return;
+
+                // One request at a time per button: hold it until the answer is in.
+                var button = evt.submitter || form.querySelector('button');
+                if (button) {
+                    if (button.disabled) return;
+                    button.disabled = true;
+                }
+
+                var succeeded = false;
+                fetch(url, { method: 'POST' })
+                    .then(function (r) {
+                        return r.text().then(function (body) {
+                            feedback.textContent = body || ('HTTP ' + r.status);
+                            succeeded = r.ok;
+                        });
+                    })
+                    .catch(function (e) {
+                        feedback.textContent = String(e);
+                    })
+                    .then(function () {
+                        if (!succeeded || !form.closest('.panel.actions')) {
+                            if (button) button.disabled = false;
+                            return;
+                        }
+                        marker.textContent = t('dashboard.refreshingIn', { seconds: REFRESH_DELAY_MS / 1000 });
+                        marker.style.display = 'block';
+                        window.setTimeout(function () { window.location.reload(); }, REFRESH_DELAY_MS);
+                    });
             });
         })();
     </script>
@@ -683,8 +691,7 @@
       is back; the natural behaviour we want.
 
       Refresh suppressed if the operator is currently typing in a
-      form (matches the htmx-action handler above — same precaution
-      against yanking input out from under the user).
+      field, so the input is not yanked out from under the user.
     -->
     <script>
         (function () {
@@ -708,7 +715,7 @@
                 // action-refresh-marker if it exists. Best-effort UI.
                 var marker = document.getElementById('action-refresh-marker');
                 if (marker) {
-                    marker.textContent = 'State changed (' + reason + ') — refreshing…';
+                    marker.textContent = t('dashboard.stateChanged', { reason: reason });
                     marker.style.display = 'block';
                 }
             }

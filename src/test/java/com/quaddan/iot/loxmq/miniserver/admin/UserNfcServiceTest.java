@@ -163,9 +163,9 @@ class UserNfcServiceTest
 
         ArgumentCaptor< String > cmd = ArgumentCaptor.forClass( String.class );
         verify( client ).sendAndAwait( cmd.capture(), any( Duration.class ) );
-        // Name is URL-encoded (space → '+')
+        // Name is URL-encoded (space → %20, never '+')
         assertThat( cmd.getValue() ).isEqualTo(
-                "addusernfc/" + uuid + "/AA:BB:CC:DD/Bob%27s+badge" );
+                "addusernfc/" + uuid + "/AA:BB:CC:DD/Bob%27s%20badge" );
     }
 
     @Test

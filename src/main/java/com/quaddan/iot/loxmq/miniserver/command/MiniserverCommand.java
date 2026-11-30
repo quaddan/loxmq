@@ -33,4 +33,13 @@ public record MiniserverCommand(String uuid,
                                 @JsonProperty( value = "command", required = true )
                                 String command)
 {
+    /**
+     * Why this command cannot be sent to the Miniserver, or {@code null} when
+     * it can. See {@link CommandText} for what is checked, and why no more.
+     */
+    public String problem()
+    {
+        String problem = CommandText.addressProblem( "uuid", uuid );
+        return problem != null ? problem : CommandText.valueProblem( "command", command, false );
+    }
 }

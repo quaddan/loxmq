@@ -13,10 +13,8 @@ import com.quaddan.iot.loxmq.miniserver.session.LoxApp3MetadataResolver;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.enterprise.event.ObservesAsync;
 import jakarta.inject.Inject;
-import org.jboss.logging.Logger;
 
 import java.time.Instant;
-import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -49,8 +47,6 @@ import java.util.concurrent.ConcurrentHashMap;
 @ApplicationScoped
 public class LiveStateSnapshot
 {
-    private static final Logger LOG = Logger.getLogger( LiveStateSnapshot.class );
-
     @Inject
     LoxApp3MetadataResolver resolver;
 
@@ -93,7 +89,7 @@ public class LiveStateSnapshot
         { return; }
         ControlMetadata meta = resolver.resolve( uuid );
         latest.put( uuid, new StateValue(
-                formatValue( rawValue, meta.format() ),
+                LiveStateText.formatted( rawValue, meta.format() ),
                 meta.unit(),
                 Instant.now().toString() ) );
     }
@@ -109,28 +105,5 @@ public class LiveStateSnapshot
     public int size()
     {
         return latest.size();
-    }
-
-    /**
-     * Apply the printf-style LoxAPP3 format to the raw value — same contract as
-     * {@code LiveStateSseEnricher.formatValue}: empty/missing format or a format
-     * mismatch falls back to {@code String.valueOf(value)}.
-     */
-    private static String formatValue( Object rawValue, String format )
-    {
-        if ( format == null || format.isEmpty() || rawValue == null )
-        {
-            return String.valueOf( rawValue );
-        }
-        try
-        {
-            return String.format( Locale.ROOT, format, rawValue );
-        }
-        catch ( RuntimeException e )
-        {
-            LOG.tracef( "format mismatch on %s with format=%s — fallback to raw",
-                        rawValue.getClass().getSimpleName(), format );
-            return String.valueOf( rawValue );
-        }
     }
 }

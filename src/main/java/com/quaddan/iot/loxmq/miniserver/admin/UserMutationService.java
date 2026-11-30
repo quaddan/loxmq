@@ -9,15 +9,12 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.quaddan.iot.loxmq.config.LoxoneConfig;
+import com.quaddan.iot.loxmq.miniserver.http.UrlPath;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
 
-import java.net.URLEncoder;
-import java.nio.charset.StandardCharsets;
 import java.time.Duration;
-import java.time.Instant;
-import java.util.Base64;
 
 /**
  * Write surface for Miniserver users. Kept separate from
@@ -73,11 +70,6 @@ import java.util.Base64;
 @ApplicationScoped
 public class UserMutationService
 {
-    /** Operator audit trail. Routed to {@code audit.log} via the
-     *  {@code "audit"} category configured in {@code application.yaml}.
-     *  Format: INFO + structured message {@code <timestamp> <op> <target> [<details>]}. */
-    private static final Logger AUDIT = Logger.getLogger( "audit" );
-
     private static final Logger LOG = Logger.getLogger( UserMutationService.class );
 
     /** Per-call budget. Slightly longer than reads since the Miniserver
@@ -138,7 +130,7 @@ public class UserMutationService
         // membership at start. Operator must call assignToGroup() next.
 
         String   json = payload.toString();
-        String   cmd  = "addoredituser/" + URLEncoder.encode( json, StandardCharsets.UTF_8 );
+        String   cmd  = "addoredituser/" + UrlPath.component( json );
         JsonNode ll   = adminClient.sendAndAwait( cmd, DEFAULT_TIMEOUT );
         requireOk( ll, "create user " + spec.name() );
 
@@ -159,7 +151,7 @@ public class UserMutationService
                     + "but no uuid in reply (value=" + value + ")" );
         }
 
-        AUDIT.infof( "%s CREATE %s/%s — OK", auditTs(), newUuid, newName );
+        AuditLog.info( "%s CREATE %s/%s — OK", AuditLog.now(), newUuid, newName );
         LOG.infof( "User created: uuid=%s name=%s", newUuid, newName );
         return new CreatedUser( newUuid, newName );
     }
@@ -204,10 +196,10 @@ public class UserMutationService
      */
     public void deleteUser( String uuid, boolean force )
     {
-        validateUuid( uuid );
+        AdminInput.requireUuid( uuid );
 
         UserDetail target = userService.getUser( uuid );
-        if ( isBindingUser( target.name() ) )
+        if ( AdminInput.isOwnUser( config, target.name() ) )
         {
             // Self-guard — NOT bypassable by force. This is a hard
             // safety rule: if the binding deletes its own login, it
@@ -216,8 +208,8 @@ public class UserMutationService
                          + ") — this is the binding's own login. Deleting it "
                          + "would lock the binding out of the Miniserver at "
                          + "the next reconnect.";
-            AUDIT.warnf( "%s REFUSE delete %s/%s — self (force ignored)",
-                         auditTs(), uuid, target.name() );
+            AuditLog.warn( "%s REFUSE delete %s/%s — self (force ignored)",
+                         AuditLog.now(), uuid, target.name() );
             throw new IllegalArgumentException( msg );
         }
         if ( target.isAdmin() && !force )
@@ -225,8 +217,8 @@ public class UserMutationService
             String msg = "Refusing to delete user " + uuid + " (" + target.name()
                          + ") — user is admin. Pass force=true to override "
                          + "(audit-logged) or use Loxone Config.";
-            AUDIT.warnf( "%s REFUSE delete %s/%s — isAdmin=true, force=false",
-                         auditTs(), uuid, target.name() );
+            AuditLog.warn( "%s REFUSE delete %s/%s — isAdmin=true, force=false",
+                         AuditLog.now(), uuid, target.name() );
             throw new IllegalArgumentException( msg );
         }
 
@@ -236,14 +228,14 @@ public class UserMutationService
 
         if ( target.isAdmin() )
         {
-            AUDIT.warnf( "%s DELETE_ADMIN_OVERRIDE %s/%s — OK (force=true)",
-                         auditTs(), uuid, target.name() );
+            AuditLog.warn( "%s DELETE_ADMIN_OVERRIDE %s/%s — OK (force=true)",
+                         AuditLog.now(), uuid, target.name() );
             LOG.warnf( "ADMIN user deleted via force flag: uuid=%s name=%s",
                        uuid, target.name() );
         }
         else
         {
-            AUDIT.infof( "%s DELETE %s/%s — OK", auditTs(), uuid, target.name() );
+            AuditLog.info( "%s DELETE %s/%s — OK", AuditLog.now(), uuid, target.name() );
             LOG.infof( "User deleted: uuid=%s name=%s", uuid, target.name() );
         }
     }
@@ -272,22 +264,22 @@ public class UserMutationService
      */
     public void editUser( String uuid, EditUserRequest patch )
     {
-        validateUuid( uuid );
+        AdminInput.requireUuid( uuid );
         if ( patch == null )
         {
             throw new IllegalArgumentException( "patch must not be null" );
         }
 
         UserDetail target = userService.getUser( uuid );
-        if ( isBindingUser( target.name() )
+        if ( AdminInput.isOwnUser( config, target.name() )
              && patch.name() != null
              && !target.name().equals( patch.name() ) )
         {
             String msg = "Refusing to rename binding user " + target.name()
                          + " → " + patch.name() + " — it would lock the binding "
                          + "out at the next session renewal.";
-            AUDIT.warnf( "%s REFUSE edit %s/%s — rename of self to %s",
-                         auditTs(), uuid, target.name(), patch.name() );
+            AuditLog.warn( "%s REFUSE edit %s/%s — rename of self to %s",
+                         AuditLog.now(), uuid, target.name(), patch.name() );
             throw new IllegalArgumentException( msg );
         }
 
@@ -295,12 +287,12 @@ public class UserMutationService
         payload.put( "uuid", uuid );
 
         String   json = payload.toString();
-        String   cmd  = "addoredituser/" + URLEncoder.encode( json, StandardCharsets.UTF_8 );
+        String   cmd  = "addoredituser/" + UrlPath.component( json );
         JsonNode ll   = adminClient.sendAndAwait( cmd, DEFAULT_TIMEOUT );
         requireOk( ll, "edit user " + uuid );
 
-        AUDIT.infof( "%s EDIT %s/%s — OK fields=[%s]",
-                     auditTs(), uuid, target.name(), summarizePatchedFields( patch ) );
+        AuditLog.info( "%s EDIT %s/%s — OK fields=[%s]",
+                     AuditLog.now(), uuid, target.name(), summarizePatchedFields( patch ) );
         LOG.infof( "User edited: uuid=%s name=%s", uuid, target.name() );
     }
 
@@ -348,17 +340,17 @@ public class UserMutationService
      */
     public void disable( String userUuid, boolean force )
     {
-        validateUuid( userUuid );
+        AdminInput.requireUuid( userUuid );
 
         UserDetail target = userService.getUser( userUuid );
-        if ( isBindingUser( target.name() ) )
+        if ( AdminInput.isOwnUser( config, target.name() ) )
         {
             // Self-guard — NOT bypassable by force.
             String msg = "Refusing to disable user " + userUuid + " (" + target.name()
                          + ") — this is the binding's own login. Disabling it "
                          + "would prevent the binding from reconnecting.";
-            AUDIT.warnf( "%s REFUSE disable %s/%s — self (force ignored)",
-                         auditTs(), userUuid, target.name() );
+            AuditLog.warn( "%s REFUSE disable %s/%s — self (force ignored)",
+                         AuditLog.now(), userUuid, target.name() );
             throw new IllegalArgumentException( msg );
         }
         if ( target.isAdmin() && !force )
@@ -366,8 +358,8 @@ public class UserMutationService
             String msg = "Refusing to disable user " + userUuid + " (" + target.name()
                          + ") — user is admin. Pass force=true to override "
                          + "(audit-logged) or use Loxone Config.";
-            AUDIT.warnf( "%s REFUSE disable %s/%s — isAdmin=true, force=false",
-                         auditTs(), userUuid, target.name() );
+            AuditLog.warn( "%s REFUSE disable %s/%s — isAdmin=true, force=false",
+                         AuditLog.now(), userUuid, target.name() );
             throw new IllegalArgumentException( msg );
         }
 
@@ -375,21 +367,24 @@ public class UserMutationService
         // URL-encoded JSON blob with the user's UUID + the fields to
         // modify. Only userState here — name / email / etc. stay
         // untouched.
-        String   json = "{\"uuid\":\"" + userUuid + "\",\"userState\":" + USER_STATE_INACTIVE + "}";
-        String   cmd  = "addoredituser/" + URLEncoder.encode( json, StandardCharsets.UTF_8 );
+        String   json = jsonMapper.createObjectNode()
+                                  .put( "uuid", userUuid )
+                                  .put( "userState", USER_STATE_INACTIVE )
+                                  .toString();
+        String   cmd  = "addoredituser/" + UrlPath.component( json );
         JsonNode ll   = adminClient.sendAndAwait( cmd, DEFAULT_TIMEOUT );
         requireOk( ll, "disable " + userUuid );
 
         if ( target.isAdmin() )
         {
-            AUDIT.warnf( "%s DISABLE_ADMIN_OVERRIDE %s/%s — OK (force=true)",
-                         auditTs(), userUuid, target.name() );
+            AuditLog.warn( "%s DISABLE_ADMIN_OVERRIDE %s/%s — OK (force=true)",
+                         AuditLog.now(), userUuid, target.name() );
             LOG.warnf( "ADMIN user disabled via force flag: uuid=%s name=%s",
                        userUuid, target.name() );
         }
         else
         {
-            AUDIT.infof( "%s DISABLE %s/%s — OK", auditTs(), userUuid, target.name() );
+            AuditLog.info( "%s DISABLE %s/%s — OK", AuditLog.now(), userUuid, target.name() );
             LOG.infof( "User disabled: uuid=%s name=%s", userUuid, target.name() );
         }
     }
@@ -406,24 +401,24 @@ public class UserMutationService
      */
     public void assignToGroup( String userUuid, String groupUuid )
     {
-        validateUuid( userUuid );
-        validateUuid( groupUuid );
+        AdminInput.requireUuid( userUuid );
+        AdminInput.requireUuid( groupUuid );
         String   cmd = "assignusertogroup/" + userUuid + "/" + groupUuid;
         JsonNode ll  = adminClient.sendAndAwait( cmd, DEFAULT_TIMEOUT );
         requireOk( ll, cmd );
-        AUDIT.infof( "%s ASSIGN user=%s group=%s — OK", auditTs(), userUuid, groupUuid );
+        AuditLog.info( "%s ASSIGN user=%s group=%s — OK", AuditLog.now(), userUuid, groupUuid );
         LOG.infof( "User %s assigned to group %s", userUuid, groupUuid );
     }
 
     /** Remove a user from a group via {@code removeuserfromgroup/{userUuid}/{groupUuid}}. */
     public void removeFromGroup( String userUuid, String groupUuid )
     {
-        validateUuid( userUuid );
-        validateUuid( groupUuid );
+        AdminInput.requireUuid( userUuid );
+        AdminInput.requireUuid( groupUuid );
         String   cmd = "removeuserfromgroup/" + userUuid + "/" + groupUuid;
         JsonNode ll  = adminClient.sendAndAwait( cmd, DEFAULT_TIMEOUT );
         requireOk( ll, cmd );
-        AUDIT.infof( "%s REMOVE user=%s group=%s — OK", auditTs(), userUuid, groupUuid );
+        AuditLog.info( "%s REMOVE user=%s group=%s — OK", AuditLog.now(), userUuid, groupUuid );
         LOG.infof( "User %s removed from group %s", userUuid, groupUuid );
     }
 
@@ -536,57 +531,10 @@ public class UserMutationService
         sb.append( label );
     }
 
-    /** True iff {@code userName} matches the binding's own login
-     *  (decoded from the base64-wrapped {@code loxone.miniserver.security
-     *  .credentials.user} property). Used by the delete / edit / disable
-     *  guards to refuse self-mutilation. */
-    private boolean isBindingUser( String userName )
-    {
-        if ( userName == null || userName.isBlank() )
-        { return false; }
-        String bindingName = decodeBase64(
-                config.miniserver().security().credentials().user() );
-        return userName.equals( bindingName );
-    }
-
-    private static void validateUuid( String uuid )
-    {
-        if ( uuid == null || uuid.length() < 30 || uuid.length() > 50 )
-        {
-            throw new IllegalArgumentException( "UUID looks malformed: " + uuid );
-        }
-    }
-
     /** Delegate to the central {@link AdminCommandResponses#requireOk}.
      *  Kept as a thin pass-through for grep-locality. */
     private static void requireOk( JsonNode ll, String label )
     {
         AdminCommandResponses.requireOk( ll, label );
-    }
-
-    /** ISO-8601 UTC timestamp prefix for audit entries. Separate from
-     *  the JBoss LogManager's own timestamp so the audit log line
-     *  carries the canonical instant even if the log format changes
-     *  later. */
-    private static String auditTs()
-    {
-        return Instant.now().toString();
-    }
-
-    /** Mirror of {@code MiniserverAdminCommandClient.decodeBase64} —
-     *  kept duplicated to avoid widening the public surface of that
-     *  class. Tolerant on plaintext input (dev / legacy configs). */
-    private static String decodeBase64( String value )
-    {
-        if ( value == null || value.isBlank() )
-        { return ""; }
-        try
-        {
-            return new String( Base64.getDecoder().decode( value ), StandardCharsets.UTF_8 );
-        }
-        catch ( IllegalArgumentException notBase64 )
-        {
-            return value;
-        }
     }
 }

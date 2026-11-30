@@ -67,6 +67,20 @@ public interface MqttClient
     void publish( String topic, int qos, boolean retain, byte[] payload );
 
     /**
+     * Publishes and waits until the broker has the message, or until
+     * {@code wait} is over — for the last words before a disconnect, which a
+     * fire-and-forget publish would lose (the DISCONNECT would overtake it).
+     *
+     * @return {@code true} when the message went out in time; {@code false}
+     *         when it did not, or when there is no connection
+     */
+    default boolean publishAndWait( String topic, int qos, boolean retain, byte[] payload, java.time.Duration wait )
+    {
+        publish( topic, qos, retain, payload );
+        return true;
+    }
+
+    /**
      * Subscribe to {@code topicFilter}. Each received message invokes
      * {@code handler(topic, payload, retained)} on a HiveMQ worker
      * thread; the handler must be quick or hand off to its own

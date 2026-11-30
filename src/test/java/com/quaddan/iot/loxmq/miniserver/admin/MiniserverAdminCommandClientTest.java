@@ -15,12 +15,14 @@ import com.quaddan.iot.loxmq.miniserver.http.MiniserverHttpClient;
 import com.quaddan.iot.loxmq.miniserver.session.MiniserverToken;
 import com.quaddan.iot.loxmq.miniserver.session.SessionState;
 import com.quaddan.iot.loxmq.miniserver.session.SessionTracker;
+import com.quaddan.iot.loxmq.testresources.LogCapture;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 
 import java.time.Duration;
+import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 
@@ -182,6 +184,112 @@ class MiniserverAdminCommandClientTest
 
         JsonNode root = client.sendAndAwait( "foo", Duration.ofSeconds( 1 ) );
         assertThat( root.path( "Code" ).asText() ).isEqualTo( "200" );
+    }
+
+    // ============================================================
+    //  What a failure shows of the command
+    // ============================================================
+
+    private static final String SECRET_UUID   = "0a5fa72f-018b-0050-1900000000000000";
+    private static final String ACCESS_CODE   = "246813";
+    private static final String PASSWORD_HASH = "5baa61e4c9b93f3f0682250b6cf8331b7ee68fd8";
+
+    @Test
+    @DisplayName( "session not RUNNING: the refusal names the command, not the access code it carries" )
+    void refusalHidesTheArgumentsOfTheCommand()
+    {
+        when( tracker.state() ).thenReturn( SessionState.DISCONNECTED );
+
+        assertThatThrownBy( () -> client.sendAndAwait( "updateuseraccesscode/" + SECRET_UUID + "/" + ACCESS_CODE,
+                                                       Duration.ofSeconds( 1 ) ) )
+                .isInstanceOf( IllegalStateException.class )
+                .hasMessageContaining( "jdev/sps/updateuseraccesscode/" + SECRET_UUID + "/…" )
+                .hasMessageNotContaining( ACCESS_CODE );
+
+        when( tracker.state() ).thenReturn( SessionState.RUNNING );
+        when( tracker.token() ).thenReturn( Optional.empty() );
+
+        assertThatThrownBy( () -> client.sendAndAwait( "updateuserpwdh/" + SECRET_UUID + "/" + PASSWORD_HASH,
+                                                       Duration.ofSeconds( 1 ) ) )
+                .isInstanceOf( IllegalStateException.class )
+                .hasMessageContaining( "jdev/sps/updateuserpwdh/" + SECRET_UUID + "/…" )
+                .hasMessageNotContaining( PASSWORD_HASH );
+    }
+
+    @Test
+    @DisplayName( "request failed on the network: neither the message nor any log line — retry included — holds the hash of the password" )
+    void networkFailureHidesTheArgumentsOfTheCommand()
+    {
+        when( httpClient.sendAuthenticatedAdminGet( anyString(), anyString(), anyString() ) )
+                .thenThrow( new InvalidLoxoneResponseException( "I/O failure calling https://miniserver/jdev/sps/updateuserpwdh/"
+                                                                + SECRET_UUID + "/…: connection reset" ) );
+
+        List< String > logged = LogCapture.everyLineOf( MiniserverAdminCommandClient.class.getName(), () ->
+                assertThatThrownBy( () -> client.sendAndAwait( "updateuserpwdh/" + SECRET_UUID + "/" + PASSWORD_HASH,
+                                                               Duration.ofSeconds( 1 ) ) )
+                        .isInstanceOf( AdminCommandException.class )
+                        .hasMessageContaining( "HTTPS GET failed for jdev/sps/updateuserpwdh/" + SECRET_UUID + "/…" )
+                        .hasMessageNotContaining( PASSWORD_HASH ) );
+
+        assertThat( logged ).as( "the client wrote something (debug lines included)" ).isNotEmpty();
+        assertThat( logged ).allSatisfy( line -> assertThat( line ).doesNotContain( PASSWORD_HASH ) );
+        assertThat( logged ).anySatisfy( line -> assertThat( line ).contains( "jdev/sps/updateuserpwdh/" + SECRET_UUID + "/…" ) );
+    }
+
+    @Test
+    @DisplayName( "request refused (HTTP 403), unreadable answer, no key for the request: the access code stays out of the message and of the log" )
+    void otherFailuresHideTheArgumentsOfTheCommand() throws Exception
+    {
+        String command = "updateuseraccesscode/" + SECRET_UUID + "/" + ACCESS_CODE;
+
+        // 403
+        when( httpClient.sendAuthenticatedAdminGet( anyString(), anyString(), anyString() ) )
+                .thenThrow( new InvalidLoxoneResponseException( "HTTP 403 from https://miniserver/jdev/sps/updateuseraccesscode/"
+                                                                + SECRET_UUID + "/…" ) );
+        List< String > logged = new java.util.ArrayList<>( LogCapture.everyLineOf( MiniserverAdminCommandClient.class.getName(), () ->
+                assertThatThrownBy( () -> client.sendAndAwait( command, Duration.ofSeconds( 1 ) ) )
+                        .isInstanceOf( AdminCommandException.class )
+                        .hasMessageContaining( "Code=403" )
+                        .hasMessageContaining( "updateuseraccesscode/" + SECRET_UUID + "/…" )
+                        .hasMessageNotContaining( ACCESS_CODE ) ) );
+
+        // an answer that is not JSON
+        org.mockito.Mockito.reset( httpClient );
+        when( httpClient.fetchHashKey( "admin" ) ).thenReturn( FAKE_HASH_BODY );
+        when( httpClient.sendAuthenticatedAdminGet( anyString(), anyString(), anyString() ) ).thenReturn( "<html>not json" );
+        logged.addAll( LogCapture.everyLineOf( MiniserverAdminCommandClient.class.getName(), () ->
+                assertThatThrownBy( () -> client.sendAndAwait( command, Duration.ofSeconds( 1 ) ) )
+                        .isInstanceOf( AdminCommandException.class )
+                        .hasMessageContaining( "Could not parse admin reply" )
+                        .hasMessageNotContaining( ACCESS_CODE ) ) );
+
+        // the key of the request cannot be fetched
+        org.mockito.Mockito.reset( httpClient );
+        when( httpClient.fetchHashKey( "admin" ) ).thenThrow( new InvalidLoxoneResponseException( "HTTP 500 from https://miniserver/jdev/sys/getkey/admin" ) );
+        logged.addAll( LogCapture.everyLineOf( MiniserverAdminCommandClient.class.getName(), () ->
+                assertThatThrownBy( () -> client.sendAndAwait( command, Duration.ofSeconds( 1 ) ) )
+                        .isInstanceOf( AdminCommandException.class )
+                        .hasMessageContaining( "Failed to compute autht hash" )
+                        .hasMessageNotContaining( ACCESS_CODE ) ) );
+
+        assertThat( logged ).isNotEmpty();
+        assertThat( logged ).allSatisfy( line -> assertThat( line ).doesNotContain( ACCESS_CODE ) );
+    }
+
+    @Test
+    @DisplayName( "the request itself is sent complete: only what is shown is shortened" )
+    void theRequestItselfIsComplete()
+    {
+        when( httpClient.sendAuthenticatedAdminGet( anyString(), anyString(), anyString() ) )
+                .thenReturn( "{\"LL\":{\"control\":\"x\",\"value\":\"\",\"Code\":\"200\"}}" );
+
+        List< String > logged = LogCapture.everyLineOf( MiniserverAdminCommandClient.class.getName(), () ->
+                client.sendAndAwait( "updateuseraccesscode/" + SECRET_UUID + "/" + ACCESS_CODE, Duration.ofSeconds( 1 ) ) );
+
+        verify( httpClient ).sendAuthenticatedAdminGet(
+                "jdev/sps/updateuseraccesscode/" + SECRET_UUID + "/" + ACCESS_CODE, "admin", FAKE_HASH );
+        assertThat( logged ).as( "a successful request is discreet too" )
+                            .allSatisfy( line -> assertThat( line ).doesNotContain( ACCESS_CODE ) );
     }
 
     // ============================================================

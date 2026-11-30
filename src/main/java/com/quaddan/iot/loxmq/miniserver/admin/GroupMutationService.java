@@ -5,6 +5,7 @@
 
 package com.quaddan.iot.loxmq.miniserver.admin;
 
+import com.quaddan.iot.loxmq.miniserver.http.UrlPath;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -12,10 +13,7 @@ import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
 
-import java.net.URLEncoder;
-import java.nio.charset.StandardCharsets;
 import java.time.Duration;
-import java.time.Instant;
 
 /**
  * Write surface for Miniserver user groups.
@@ -67,10 +65,6 @@ import java.time.Instant;
 @ApplicationScoped
 public class GroupMutationService
 {
-    /** Operator audit trail. Routed to {@code audit.log} via the
-     *  {@code "audit"} logger category. */
-    private static final Logger AUDIT = Logger.getLogger( "audit" );
-
     private static final Logger LOG = Logger.getLogger( GroupMutationService.class );
 
     /** Per-call budget. Same as {@link UserMutationService} — the
@@ -109,7 +103,7 @@ public class GroupMutationService
 
         ObjectNode payload = buildPatchPayload( spec );
         String     json    = payload.toString();
-        String     cmd     = "addeditusergroup/" + URLEncoder.encode( json, StandardCharsets.UTF_8 );
+        String     cmd     = "addeditusergroup/" + UrlPath.component( json );
         JsonNode   ll      = adminClient.sendAndAwait( cmd, DEFAULT_TIMEOUT );
         AdminCommandResponses.requireOk( ll, "create group " + spec.name() );
 
@@ -124,7 +118,7 @@ public class GroupMutationService
                     + "but no uuid in reply (value=" + value + ")" );
         }
 
-        AUDIT.infof( "%s CREATE_GROUP %s/%s — OK", auditTs(), newUuid, newName );
+        AuditLog.info( "%s CREATE_GROUP %s/%s — OK", AuditLog.now(), newUuid, newName );
         LOG.infof( "Group created: uuid=%s name=%s", newUuid, newName );
         return new CreatedGroup( newUuid, newName );
     }
@@ -145,7 +139,7 @@ public class GroupMutationService
      */
     public void editGroup( String uuid, EditGroupRequest patch )
     {
-        validateUuid( uuid );
+        AdminInput.requireUuid( uuid );
         if ( patch == null )
         {
             throw new IllegalArgumentException( "patch must not be null" );
@@ -155,12 +149,12 @@ public class GroupMutationService
         payload.put( "uuid", uuid );
 
         String   json = payload.toString();
-        String   cmd  = "addeditusergroup/" + URLEncoder.encode( json, StandardCharsets.UTF_8 );
+        String   cmd  = "addeditusergroup/" + UrlPath.component( json );
         JsonNode ll   = adminClient.sendAndAwait( cmd, DEFAULT_TIMEOUT );
         AdminCommandResponses.requireOk( ll, "edit group " + uuid );
 
-        AUDIT.infof( "%s EDIT_GROUP %s — OK fields=[%s]",
-                     auditTs(), uuid, summarizePatchedFields( patch ) );
+        AuditLog.info( "%s EDIT_GROUP %s — OK fields=[%s]",
+                     AuditLog.now(), uuid, summarizePatchedFields( patch ) );
         LOG.infof( "Group edited: uuid=%s", uuid );
     }
 
@@ -180,13 +174,13 @@ public class GroupMutationService
      */
     public void deleteGroup( String uuid )
     {
-        validateUuid( uuid );
+        AdminInput.requireUuid( uuid );
 
         String   cmd = "deleteusergroup/" + uuid;
         JsonNode ll  = adminClient.sendAndAwait( cmd, DEFAULT_TIMEOUT );
         AdminCommandResponses.requireOk( ll, cmd );
 
-        AUDIT.infof( "%s DELETE_GROUP %s — OK", auditTs(), uuid );
+        AuditLog.info( "%s DELETE_GROUP %s — OK", AuditLog.now(), uuid );
         LOG.infof( "Group deleted: uuid=%s", uuid );
     }
 
@@ -221,18 +215,5 @@ public class GroupMutationService
             sb.append( "description" );
         }
         return sb.toString();
-    }
-
-    private static void validateUuid( String uuid )
-    {
-        if ( uuid == null || uuid.length() < 30 || uuid.length() > 50 )
-        {
-            throw new IllegalArgumentException( "UUID looks malformed: " + uuid );
-        }
-    }
-
-    private static String auditTs()
-    {
-        return Instant.now().toString();
     }
 }

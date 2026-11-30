@@ -36,21 +36,30 @@ class UsersPageIT
                .statusCode( 200 )
                .contentType( containsString( "text/html" ) )
                .body( containsString( "Users" ) )
-               .body( containsString( "users-snapshot" ) )    // JS fetch target
-               .body( containsString( "Groups" ) );
+               .body( containsString( "Groups" ) )
+               // The script of the page is a file of its own, loaded with the
+               // token of the build (the browser must not keep an older copy).
+               .body( containsString( "<script src=\"/js/users.js?v=" ) );
+
+        given().when()
+               .get( "/js/users.js" )
+               .then()
+               .statusCode( 200 )
+               .contentType( containsString( "javascript" ) )
+               .body( containsString( "users-snapshot" ) );   // JS fetch target
     }
 
     @Test
     @DisplayName( "GET /users — page includes mutations UI" )
     void pageIncludesMutationsUI()
     {
-        // Verify the JS mutation surface lives in the rendered page :
+        // Verify the JS mutation surface lives in the script of the page :
         // - disableUser function (POST /disable)
         // - addToGroup / removeFromGroup functions
         // - the Groups section block builder
         // - the "Disable" data-action attribute on the user row template
         given().when()
-               .get( "/users" )
+               .get( "/js/users.js" )
                .then()
                .statusCode( 200 )
                .body( containsString( "disableUser" ) )
@@ -166,9 +175,10 @@ class UsersPageIT
     @DisplayName( "GET /users — page includes CRUD UI" )
     void pageIncludesCrudUI()
     {
-        // Verify the JS CRUD surface lives in the rendered page :
-        // - + New user button, Delete data-action, edit form scaffolding
-        // - create-modal element + create-form / edit-form / EDIT_FIELDS
+        // Verify the CRUD surface: in the page,
+        // - + New user button, create-modal element, the Edit and Groups tabs
+        // and in its script,
+        // - Delete data-action, edit form scaffolding (EDIT_FIELDS)
         given().when()
                .get( "/users" )
                .then()
@@ -176,11 +186,18 @@ class UsersPageIT
                .body( containsString( "open-create" ) )
                .body( containsString( "+ New user" ) )
                .body( containsString( "create-modal" ) )
-               .body( containsString( "data-action=\"delete\"" ) )
-               .body( containsString( "EDIT_FIELDS" ) )
-               .body( containsString( "buildEditPatch" ) )
                .body( containsString( "data-tab=\"edit\"" ) )
                .body( containsString( "data-tab=\"groups\"" ) );
+
+        given().when()
+               .get( "/js/users.js" )
+               .then()
+               .statusCode( 200 )
+               .body( containsString( "open-create" ) )
+               .body( containsString( "create-modal" ) )
+               .body( containsString( "data-action=\"delete\"" ) )
+               .body( containsString( "EDIT_FIELDS" ) )
+               .body( containsString( "buildEditPatch" ) );
     }
 
     @Test
@@ -284,6 +301,14 @@ class UsersPageIT
                .then()
                .statusCode( 200 )
                .body( containsString( "data-tab=\"auth\"" ) )
+               .body( containsString( "auth-pw-save" ) )
+               .body( containsString( "auth-visu-save" ) )
+               .body( containsString( "auth-code-save" ) );
+
+        given().when()
+               .get( "/js/users.js" )
+               .then()
+               .statusCode( 200 )
                .body( containsString( "auth-pw-save" ) )
                .body( containsString( "auth-visu-save" ) )
                .body( containsString( "auth-code-save" ) )
@@ -441,7 +466,7 @@ class UsersPageIT
     void pageWiresMetadataFetch()
     {
         given().when()
-               .get( "/users" )
+               .get( "/js/users.js" )
                .then()
                .statusCode( 200 )
                .body( containsString( "refreshMetadata" ) )
@@ -462,6 +487,14 @@ class UsersPageIT
                .then()
                .statusCode( 200 )
                .body( containsString( "data-tab=\"nfc\"" ) )
+               .body( containsString( "nfc-tags-list" ) )
+               .body( containsString( "nfc-discover" ) )
+               .body( containsString( "nfc-add" ) );
+
+        given().when()
+               .get( "/js/users.js" )
+               .then()
+               .statusCode( 200 )
                .body( containsString( "nfc-tags-list" ) )
                .body( containsString( "nfc-discover" ) )
                .body( containsString( "nfc-add" ) )
@@ -560,11 +593,23 @@ class UsersPageIT
     void pageWiresAdminOverride()
     {
         given().when()
-               .get( "/users" )
+               .get( "/js/users.js" )
                .then()
                .statusCode( 200 )
                .body( containsString( "data-admin" ) )
                .body( containsString( "force=true" ) )
+               // The two steps of the confirmation, for a disable and for a
+               // delete: the script names their texts, the translations hold them.
+               .body( containsString( "users.confirm.disableAdmin" ) )
+               .body( containsString( "users.prompt.retypeName" ) )
+               .body( containsString( "users.confirm.deleteAdmin" ) )
+               .body( containsString( "users.prompt.retypeNameDelete" ) )
+               .body( containsString( "users.toast.disabledForced" ) );
+
+        given().when()
+               .get( "/js/i18n.js" )
+               .then()
+               .statusCode( 200 )
                .body( containsString( "admin override" ) )
                .body( containsString( "retype the user name" ) );
     }
@@ -632,6 +677,13 @@ class UsersPageIT
                .statusCode( 200 )
                .body( containsString( "open-create-group" ) )
                .body( containsString( "+ New group" ) )
+               .body( containsString( "group-modal" ) );
+
+        given().when()
+               .get( "/js/users.js" )
+               .then()
+               .statusCode( 200 )
+               .body( containsString( "open-create-group" ) )
                .body( containsString( "group-modal" ) )
                .body( containsString( "data-action=\"edit-group\"" ) )
                .body( containsString( "data-action=\"delete-group\"" ) )
@@ -731,7 +783,7 @@ class UsersPageIT
     void pageWiresAbortController()
     {
         given().when()
-               .get( "/users" )
+               .get( "/js/users.js" )
                .then()
                .statusCode( 200 )
                .body( containsString( "pageAbortController" ) )

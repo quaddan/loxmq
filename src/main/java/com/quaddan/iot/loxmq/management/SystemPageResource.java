@@ -20,7 +20,7 @@ import org.eclipse.microprofile.openapi.annotations.tags.Tag;
  * <p>Thin shell — like {@link LogsPageResource} / {@link UsersPageResource}: the
  * page is HTML + vanilla JS that loads the curated command catalogue from
  * {@code /js/system-commands.json}, lets the operator pick a command, and POSTs
- * it to {@link ManagementResource#systemCommand} ({@code /api/v1/system-command}),
+ * it to {@link SystemResource#systemCommand} ({@code /api/v1/system-command}),
  * which returns the raw {@code LL} JSON reply. LAN-only, unauthenticated by
  * design (no bearer auth). Destructive commands are gated behind a confirm in
  * the JS. User and token-management commands are intentionally NOT listed here

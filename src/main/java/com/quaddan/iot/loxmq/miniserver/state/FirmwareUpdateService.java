@@ -5,10 +5,12 @@
 
 package com.quaddan.iot.loxmq.miniserver.state;
 
+import com.quaddan.iot.loxmq.config.LoxoneConfig;
 import com.quaddan.iot.loxmq.miniserver.identity.MiniserverGeneration;
 import com.quaddan.iot.loxmq.miniserver.identity.MiniserverIdentity;
 import com.quaddan.iot.loxmq.miniserver.identity.MiniserverVersion;
 import com.quaddan.iot.loxmq.miniserver.session.MiniserverConnectedEvent;
+import com.quaddan.iot.loxmq.util.logging.LogText;
 import io.quarkus.runtime.Startup;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.enterprise.event.ObservesAsync;
@@ -53,7 +55,9 @@ import java.util.regex.Pattern;
  * Unlike the otherwise LAN-only binding, this reaches the public internet
  * ({@code https://update.loxone.com}). Strictly best-effort and isolated: any
  * failure (offline, timeout, unparseable) is swallowed and the dashboard simply
- * shows no firmware badge until a later check succeeds.
+ * shows no firmware badge until a later check succeeds. The automatic check
+ * can be switched off ({@code loxone.miniserver.firmware-check.automatic});
+ * the on-demand one always stays available.
  *
  * <h3>Holder + observer pattern</h3>
  * Mirrors {@link SdCardHealthService}: {@code @ApplicationScoped @Startup}, an
@@ -75,6 +79,12 @@ public class FirmwareUpdateService
     @Inject
     MiniserverState miniserverState;
 
+    @Inject
+    LoxoneConfig config;
+
+    @Inject
+    DiagnosticsRunner diagnostics;
+
     private final HttpClient http = HttpClient.newBuilder()
                                               .connectTimeout( Duration.ofSeconds( 8 ) )
                                               .build();
@@ -85,10 +95,18 @@ public class FirmwareUpdateService
     /** Outcome of a firmware-version check. */
     public record Status( MiniserverVersion latest, boolean upToDate, Instant checkedAt ) {}
 
-    /** Session reached RUNNING → compare against the latest published firmware once. */
+    /** Session reached RUNNING → compare against the latest published firmware
+     *  once, unless {@code loxone.miniserver.firmware-check.automatic} is off.
+     *  Handed to {@link DiagnosticsRunner}: the check waits for a server on
+     *  the internet and must not hold back the other observers of the event. */
     void onMiniserverConnected( @ObservesAsync MiniserverConnectedEvent event )
     {
-        runCheck();
+        if ( !config.miniserver().firmwareCheck().automatic() )
+        {
+            LOG.debug( "Automatic firmware check is off (loxone.miniserver.firmware-check.automatic=false)" );
+            return;
+        }
+        diagnostics.submit( "Firmware check", this::runCheck );
     }
 
     /**
@@ -135,7 +153,7 @@ public class FirmwareUpdateService
             // handler. Keep the last-known status; the next connect (or on-demand
             // run) retries.
             LOG.warnf( "Firmware update check failed — %s",
-                       e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName() );
+                       LogText.reason( e ) );
             return Optional.empty();
         }
     }
@@ -158,7 +176,8 @@ public class FirmwareUpdateService
         return generation == MiniserverGeneration.GEN1 ? "ms" : "ms2";
     }
 
-    private String fetch() throws Exception
+    /** Not private: a test replaces it, so that no test asks the real server. */
+    String fetch() throws Exception
     {
         HttpRequest request = HttpRequest.newBuilder( URI.create( UPDATE_CHECK_URL ) )
                                          .timeout( Duration.ofSeconds( 10 ) )
@@ -177,7 +196,7 @@ public class FirmwareUpdateService
      *  packed 8-digit integer (read in pairs) into a {@link MiniserverVersion}:
      *  {@code 17000331} → {@code 17.0.3.31}. Integer math handles a major of any
      *  length (so {@code 9000331} → {@code 9.0.3.31} too). */
-    private static Optional< MiniserverVersion > parseLatest( String xml, String channel )
+    static Optional< MiniserverVersion > parseLatest( String xml, String channel )
     {
         Pattern block = Pattern.compile(
                 "<update\\b[^>]*\\btype=\"" + Pattern.quote( channel ) + "\"[^>]*>(.*?)</update>",

@@ -5,10 +5,23 @@
 
 package com.quaddan.iot.loxmq.util;
 
+import com.quaddan.iot.loxmq.config.LoxoneConfig;
+import io.quarkus.arc.Arc;
 import io.quarkus.qute.TemplateGlobal;
+
+import java.util.Locale;
 
 /**
  * Qute globals available to every (checked) template.
+ *
+ * <h3>{@code defaultTheme}</h3>
+ * The operator-configured default UI theme
+ * ({@code loxone.management.default-theme}: {@code auto|light|dark}), lower-cased
+ * and injected into each page's {@code <html data-default-theme=…>} so
+ * {@code js/theme.js} can apply it synchronously, before the first paint, for a
+ * browser that has no per-user preference yet. Read through the typed
+ * {@link LoxoneConfig} mapping so the {@code @WithDefault("auto")} lives in one
+ * place.
  *
  * <h3>{@code cacheBust}</h3>
  * A per-build token appended as {@code ?v=<cacheBust>} to the static JS the
@@ -31,4 +44,15 @@ public final class TemplateGlobals
 
     @TemplateGlobal
     public static final String cacheBust = Long.toHexString( System.currentTimeMillis() );
+
+    /**
+     * {@code loxone.management.default-theme} as a lower-case {@code auto} /
+     * {@code light} / {@code dark} string for {@code <html data-default-theme=…>}.
+     */
+    @TemplateGlobal
+    public static String defaultTheme()
+    {
+        return Arc.container().instance( LoxoneConfig.class ).get()
+                  .management().defaultTheme().name().toLowerCase( Locale.ROOT );
+    }
 }

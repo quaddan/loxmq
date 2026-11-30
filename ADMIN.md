@@ -1,266 +1,174 @@
 <img src="src/main/resources/META-INF/resources/images/loxmq-logo.svg" alt="loxmq">
 
-# Admin surface — Users · Schedules · Logs · Commands · System
+# Using the web interface
 
-Beyond the **passive** bridge (outbound state events + inbound command I/O),
-loxmq exposes an **active** admin surface to the Miniserver: REST endpoints
-plus five management pages (`/commands`, `/system`, `/users`, `/schedules`, `/logs`). This document
-is the single home for that surface — both **how it is built** (design) and
-**how to use it** (operator guide).
+A guide to the seven pages of `loxmq`. Open them in a browser at the address
+of your installation (for example `https://loxmq.example.com:8443/`).
 
-Deep protocol/CDI rationale lives in [ARCHITECTURE.md](./ARCHITECTURE.md);
-incident diagnosis lives in [RUNBOOK.md](./RUNBOOK.md).
+At the top right of every page you can switch the **language** (French /
+English / German) and the **theme** (light / dark). Both choices are remembered
+by your browser.
 
-**Contents**
+Button colours mean the same thing everywhere: **green** creates or connects,
+**blue** is a neutral action, **red** deletes or stops, **grey** is secondary.
 
-1. [What the surface exposes](#1-what-the-surface-exposes)
-2. [Design](#2-design)
-3. [Operator guide — the pages](#3-operator-guide--the-pages)
-4. [Transport reliability notes](#4-transport-reliability-notes)
+> There is no login: anyone who can open these pages can use them. See
+> [SECURITY.md](./SECURITY.md).
 
 ---
 
-## 1. What the surface exposes
+## Dashboard — `/`
 
-| Endpoint group                                        | Verb        | Purpose                                                              | Spec                          |
-|-------------------------------------------------------|-------------|----------------------------------------------------------------------|-------------------------------|
-| `/api/v1/schedules`                                   | full CRUD   | operating calendar (seasonal modes, holidays, off-season) without Loxone Config | *OperatingModeSchedule* V14.4 |
-| `/api/v1/users` + `/api/v1/groups`                    | read-only   | visual audit of Miniserver users and groups                          | *Usermanagement* V17          |
-| `/api/v1/users/{uuid}/disable`                        | POST        | disable a user (refuses if the target is an admin)                   | *Usermanagement* V17          |
-| `/api/v1/users/{uuid}/groups/{gid}`                   | POST/DELETE | assign / remove group membership                                     | *Usermanagement* V17          |
-| `/api/v1/commands`                                    | POST        | send a command to a control (encrypted WS → Miniserver; actuates a real device) | *Communicating…* `jdev/sps/io` |
-| `/api/v1/commands/inbound`                            | GET/PUT     | read / toggle inbound (MQTT) command processing — runtime kill-switch | —                             |
-| `/api/v1/system-command`                              | POST        | run a catalogued `jdev` diagnostic command (System/PLC/Config/CAN bus); returns the raw `LL` reply | *Communicating…* `jdev/*` (catalogue: Postman + community) |
-| `/api/v1/state/current`                               | GET         | last known value per state-UUID — read-model for the Commands page   | —                             |
-| `/api/v1/logs/old`                                    | DELETE      | delete rotated (archived) log backups; keeps the active logs         | —                             |
+The dashboard answers one question: *is everything connected?*
 
-Each group is backed by a Qute page (`/commands`, `/system`, `/schedules`, `/users`, `/logs`) — a
-minimal HTML shell + vanilla JS (~150–700 lines) that calls the REST
-endpoints via `fetch`. No external JS dependency, and the page renders even
-if the session is `DISCONNECTED` (no server-side serialization of entries).
+- **Miniserver** — the state of the connection (`RUNNING` means all good), the
+  Miniserver identity, the access token and when it will next be renewed, and
+  the response time of the last keep-alive.
+- **MQTT** — whether the broker is connected, and since when.
+- **SD card** and **firmware** — the result of the last check, with a button to
+  run each check again now. The firmware check asks Loxone's update server on
+  the internet; it runs at each connection to the Miniserver unless you set
+  `loxone.miniserver.firmware-check.automatic=false`.
 
----
+The action buttons let you connect, disconnect or reconnect each side and
+renew the token.
 
-## 2. Design
+- **Disconnect** closes the connection and keeps it closed: loxmq does not
+  reconnect by itself after a disconnection you asked for. It first asks the
+  Miniserver to cancel its access token, so that no valid token is left
+  behind. Press **Connect** (or **Force reconnect**) to bring it back.
+- **Force reconnect** closes the connection and logs in again at once. The
+  token is not cancelled.
+- **Kill token** cancels the token on the Miniserver and closes the
+  connection; it stays closed until you press **Connect** again, which logs in
+  from scratch. It cancels the token even when
+  `loxone.miniserver.security.token.kill-on-close` is `false`.
 
-### Synchronous request/reply correlation
+The answer shown under the buttons (*Answer of the last action*) says whether
+the Miniserver confirmed the cancellation (`tokenCancelled`). The connection
+is closed either way.
 
-`MiniserverAdminCommandClient` adds a synchronous request/reply layer on top
-of the encrypted WebSocket pipeline. The Loxone protocol carries no
-per-request correlation ID, but each encrypted response echoes verbatim the
-encrypted `control` that was sent. The client decrypts that echo with the
-session AES key (held by `LoxoneCryptoService`) and uses it as the matching
-key against a `ConcurrentMap` registry of pending `CompletableFuture`s.
+When loxmq stops, it cancels its token the same way before it closes the
+connection.
 
-Two callers racing on the same path share one future via `putIfAbsent`
-(idempotent for reads; writes are naturally serialised by the form-post).
-This lives side by side with the `MiniserverCommandEvent` pipeline that
-republishes everything on MQTT — both observers coexist.
+A connection that is lost for any other reason (Miniserver restart, network
+cut) comes back by itself.
 
-### Dedicated audit log
+The page updates by itself when something changes.
 
-User mutations are written to a separate `audit.log` (category `"audit"`,
-routed out of the main log by a dedicated handler in `application.yaml`,
-30-day rotation). The format is ISO-8601 + `DISABLE` / `REFUSE` / `ASSIGN` /
-`REMOVE`, so an operator can produce a one-off report with `grep`.
+## Live states — `/states`
 
-### No bearer auth (deliberate)
+Shows the Miniserver states as they change.
 
-There is intentionally **no per-endpoint auth** on the admin surface. As
-long as the global posture stays LAN+VPN, ad-hoc auth on one endpoint would
-be premature; if the surface is ever exposed, the right move is a uniform
-session-aware filter on **all** routes (reads and writes), not a one-off.
-Belt and braces meanwhile: the audit log, the admin-protection guard on
-`disable`, and standardised HTTP error mapping. (Rationale in the
-`UserMutationService` javadoc.)
+- Filter by **type**, **room**, **category** or **name**.
+- Each line shows the latest value and a small history curve.
 
-### V17 protocol quirks handled
+If the lists are empty, the connection to the Miniserver is probably not
+`RUNNING` — check the dashboard.
 
-The Users surface absorbs several firmware/spec inconsistencies:
+## Commands — `/commands`
 
-| Quirk                                    | Handling                                                              | Effect           |
-|------------------------------------------|----------------------------------------------------------------------|------------------|
-| `addedituser` endpoint 404              | V17 p.7-8 → the real command is `addoredituser`                       | Create/Edit work |
-| `UserDetail.userGroups` always empty     | V17 p.5-6 returns `usergroups` (lowercase); the binding read camelCase | Membership shows |
-| 400 "Check calMode" on user/group        | `hint400(cmd, value)` is context-aware (schedule vs user vs idempotent) | Clear message    |
-| Date fields swallowed                    | `UserDetail` extended with `validUntil` / `validFrom` / `expirationAction` | Edit prefill OK  |
+Send a command to a Loxone control.
 
-`extractStringListTolerant(root, names…)` tries several spellings (V17
-canonical first, fallbacks next) to absorb cases where one payload mixes
-`usergroups` (lowercase) with `nfcTags` (camelCase).
+1. Choose the control with the **room → category → control** lists. Controls
+   that belong to a bigger block (for example the individual outputs of a
+   lighting controller) are listed too.
+2. Or paste an identifier in the **UUID** field. It accepts the identifier of a
+   control *or* of one of its states (the kind you see in MQTT topics); the
+   matching control is selected for you. An unknown identifier is shown in red.
+3. Choose a command from the list offered for that kind of control, or type
+   your own in **Custom command** (only the command itself, for example `on`
+   — not the full Loxone path).
+4. Press **Send**.
 
-### UI patterns
+> **A click acts on the real device immediately.** There is no confirmation.
 
-**Single status source — `computeUserStatus(detail)`.** One function
-(`users.html`) interprets `userState` + `validFrom`/`validUntil` against the
-current time (UTC-safe: Loxone epoch is seconds since 2009-01-01, offset
-1230768000 to Unix). It returns `{kind, text}` and feeds **three** surfaces:
-the View tab, the State chip colour, and the Members chips in the Groups
-table. One place to change if the semantics evolve.
+**Current state** shows the live values of the selected control, so you can
+see the effect of your command.
 
-**Lazy enrichment — N+1 amortised.** `getuserlist2` (V17 p.4) returns only
-name/uuid/isAdmin/userState. To get `validUntil`/`validFrom`/`userGroups`
-you must call `getuser/{uuid}` per user. Blocking the render on N calls would
-be unacceptable, so `enrichAllUsers(users)` fires them in parallel (bounded
-by an admin semaphore + the browser's ~6 parallel fetches), and each
-resolution broadcasts to the Validity cell, the State chip, and the group
-Member chips. After `Promise.allSettled`, `finalizeEmptyGroupCells` turns
-still-empty containers into a "no members" placeholder and sorts the chips
-alphabetically (accent-insensitive `localeCompare(sensitivity:'base')`).
+The switch at the top of the page **pauses the processing of commands received
+from MQTT**. While it is off, those commands are ignored (and logged). It comes
+back on by itself when loxmq restarts.
 
-**Refresh — 30 s with pause-on-modal.** `/users` and `/schedules` auto-refresh
-every 30 s; on `/users` the tick is skipped while any modal is open so the
-operator's form is not wiped. The cadence is a compromise (a full
-enrichment round is ~1–2 s for 20 users, semaphore-bounded). State is
-session-scoped (no `localStorage`), so the toggle does not leak between
-operators.
+## Schedules — `/schedules`
 
-**Palette — one semantic mapping across pages:**
+Edit the Miniserver's operating-mode calendar (holidays, seasons, special
+days) without opening Loxone Config. You can add, change and delete entries.
 
-| Colour                  | Chip            | Button                                                                   |
-|-------------------------|-----------------|--------------------------------------------------------------------------|
-| green (`--accent-up`)   | Active          | **Create / add** (`.btn-success`) — + New user/group, Add tag, Add schedule |
-| amber (`--accent-warn`) | Pending         | —                                                                        |
-| gray (`--fg-dim`)       | Disabled        | Disable (`.btn-muted`), secondary / Cancel (`.btn-secondary`)            |
-| red (`--accent-down`)   | Expired/Unknown | **Delete / destructive** (`.btn-danger`)                                 |
-| blue (`--accent`)       | —               | **neutral action** (default / `.btn-primary`) — View/Edit, Refresh, Save changes |
+An entry can be defined as: a date every year, a number of days before or
+after Easter, a one-off period, a period every year, or a day of the week.
 
-Chip text is black on every colour (white on red lacked contrast in dim light).
-Since v1.2.0 this mapping extends to the dashboard too — **green** also marks
-*connect*, **red** also marks *disconnect/reboot* (stop/destructive).
+## Users — `/users`
 
----
+Manage the Miniserver's users and groups: create, edit, disable, delete, put
+a user in a group or take them out, change a password, a visualisation
+password or an access code, and add or remove an NFC tag.
 
-## 3. Operator guide — the pages
+loxmq refuses to disable an administrator account, to avoid locking yourself
+out.
 
-### Commands — send a command to a control
+**Reading the user list**
 
-`/commands` reuses the room → category → control cascade, **including
-sub-controls** — the individual Dimmer/Switch outputs of a `LightControllerV2`
-etc., addressed by their own `uuidAction` (may carry a channel suffix like
-`/AI2`). Pick a control, or paste a **control OR state UUID** in the single
-UUID field: a *state* UUID — the kind seen in MQTT / `/states` — resolves to
-its commandable control and auto-selects it; an unknown UUID flags *Unknown*
-in red. The per-type command list comes from the curated
-`control-commands.json`; the **Custom command** field sends a raw token as-is
-(the ⓘ help explains you type only the token — *not* `jdev/sps/io/…` nor the
-UUID — and it refuses to send with an empty UUID). **Current state** shows each
-state's live value (seeded from `GET /api/v1/state/current`, kept live on the
-SSE stream). Sending `POST /api/v1/commands {uuid, command}` forwards to the
-Miniserver over the encrypted WS — **fire-and-forget** (no confirmation
-dialog; a click actuates the device). The top bar toggles **inbound command
-processing** (the MQTT `…/command` + `…/api` kill-switch via
-`PUT /api/v1/commands/inbound`); the label turns red when disabled.
+- The **State** label says how the account is set up: always active, disabled,
+  active until a date, active from a date, or active between two dates.
+- The **Validity** column gives the dates.
+- The **colour** of the label tells you what is true right now:
 
-### System — run a diagnostic command
+| Colour | Meaning                                                          |
+|--------|------------------------------------------------------------------|
+| green  | active now                                                       |
+| amber  | not active yet (the start date is in the future)                 |
+| red    | expired — or the dates are incomplete on the Miniserver          |
+| grey   | disabled                                                         |
 
-`/system` lets you query the Miniserver with a **diagnostic** command (it reads
-device state; it does not actuate a control). Pick one from the catalogue —
-grouped by domain **System** (`jdev/sys` — CPU, heap, tasks, cycles, date/time,
-SD test, NTP, reboot…), **PLC** (`jdev/sps` — status, state, enum dev/in/out,
-program restart), **Config/Network** (`jdev/cfg` — firmware, MAC, DNS, gateway,
-mask…) and **CAN bus** (`jdev/bus`) — then **Send**; the raw `LL` JSON reply is
-shown and can be saved to a file (**Save**; `.json`/`.xml`/`.txt` inferred from
-the content).
+Hover over a label to read the details.
 
-Each command is tagged **read-only** (safe), **action** (benign effect) or
-**destructive**; the destructive ones (`logoff`, `reboot`, PLC `restart`) prompt
-a confirm. ⚠️ On a **shared production Miniserver**, avoid the disruptive ones
-(reboot / restart / logoff / setdatetime) unless intended. Only commands present
-in the catalogue (`system-commands.json`) are accepted server-side — user,
-token and crypto commands are refused by construction (`400`), the session must
-be `RUNNING` (`409` otherwise), and a Miniserver/transport error returns `502`.
+**Groups** — the *Members* cell first shows "loading…" while the details of
+each user are fetched, then the members, or "no members". A red `?` means the
+details of a user could not be read: hover over it for the reason, and look at
+`error.log` on the Logs page.
 
-### Users — `State` chip vs `Validity` column
+The page refreshes every 30 seconds (untick **auto 30s** to stop that). It
+never refreshes while you have a form open.
 
-- The **`State` chip** shows the *configured mode*: `Active (no time limit)`,
-  `Disabled`, `Enabled until`, `Enabled from`, `Timespan` — i.e. `userState`
-  on the Loxone side (V17 Usermanagement p.14).
-- The **`Validity` column** shows the *effective window*: `no limit`,
-  `until 2026-06-30 18:00`, `from 2026-06-01 08:00`, a `from → to` range, or
-  `—` for states without dates. Source: `getuser/{uuid}` `validUntil` /
-  `validFrom`.
+Every change you make here is recorded in `audit.log`.
 
-The chip answers "how it works" (mode); the column answers "when" (dates).
+## Logs — `/logs`
 
-### Users — what the chip colour means
+Read the log files without logging in to the server.
 
-The chip **text** stays the mode; the **colour** reflects the live status
-from `computeUserStatus`:
+| File              | Content                                                    |
+|-------------------|------------------------------------------------------------|
+| `application.log` | everything                                                 |
+| `warn.log`        | warnings only                                              |
+| `error.log`       | errors only                                                |
+| `commands.log`    | what happened to every command (sent, ignored, and why)    |
+| `audit.log`       | changes made to users and groups                           |
 
-| Colour | Status   | Tooltip example                               |
-|--------|----------|-----------------------------------------------|
-| green  | active   | `Active — expires 2026-06-30 18:00`           |
-| amber  | pending  | `Pending — starts 2026-06-01 08:00`           |
-| red    | expired  | `Expired since 2025-12-31 23:59`              |
-| red    | unknown  | `Missing validFrom or validUntil for state=4` |
-| gray   | disabled | `Disabled`                                    |
+- **Lines** — how many of the last lines are shown: 500 by default, 5 000 at
+  most. One answer is also limited to 8 MB: with very long lines you may get
+  fewer lines than asked, the oldest ones being left out.
+- **Minimum level** — `WARN+` shows warnings *and* errors.
+- **auto (1s)** — follows the file live. If you scroll up to read, the page
+  stops jumping to the bottom until you scroll back down.
+- **Show old logs** reveals the archived files; **Delete old logs** removes
+  them. The current files are never deleted.
 
-`unknown` (red "Missing"): a `Timespan` user (state 4) **must** carry both
-`validFrom` and `validUntil` per spec; if one is `0`/`null` (a partial edit
-in Loxone Config), the chip flags the inconsistent Miniserver-side config.
+## System — `/system`
 
-### Users — group membership and the `Members` cell
+Ask the Miniserver a diagnostic question and read its raw answer. Choose a
+command from the list — grouped into **System**, **PLC**, **Configuration /
+Network** and **CAN bus** — and press **Send**. **Save** stores the answer in a
+file.
 
-A `Members` cell that shows `loading…` then `no members` is normal for an
-empty group. The flow: `users-snapshot` renders the tables immediately with
-empty cells → `enrichAllUsers` fires one `getuser/{uuid}` per user → each
-response appends a chip to the groups that user belongs to → after all
-settle, still-empty cells get the `no members` placeholder. A cell that
-shows a red `?` means enrichment failed (timeout/403/network) — hover for
-the message, and check the `/logs` panel (`error.log`) for an
-`AdminCommandException`.
+Each command is marked:
 
-If a user you just assigned does **not** appear: that was a historical bug
-(camelCase `userGroups` vs spec `usergroups`), now handled tolerantly. If it
-persists despite a successful assign, check `error.log` for a
-`getuser/{uuid}` failure. Chip order is alphabetical and stable
-(accent-insensitive sort).
+- **read-only** — safe, it only reads information;
+- **action** — has a harmless effect;
+- **destructive** — for example restarting the Miniserver. These ask for a
+  confirmation.
 
-### Users / Schedules — auto-refresh
+> On a Miniserver that runs a real home, think twice before using the
+> destructive commands (restart, log off, set date and time).
 
-A 30 s `setInterval` calls `refresh()`; toggle it with the `☑ auto 30s`
-checkbox. On `/users`, the tick pauses while a modal (View / Edit / Create /
-Group) is open. Force an immediate refresh with the `↻ Refresh` button. The
-preference is session-scoped (it does not leak to the next operator).
-
-### Logs — filter and auto-scroll
-
-- **`Min level: WARN+`** is a severity-≥ filter: `WARN+` shows WARN **and**
-  ERROR (everything at least as severe). Stack-trace continuation lines
-  inherit their parent line's level, so filtering `ERROR` keeps the whole
-  multi-line block, not just the header.
-- **Smart auto-scroll**: the viewer chases the bottom only if you were
-  already at the bottom before the refresh (50 px tolerance); otherwise your
-  scroll position is preserved so you can read history without being yanked
-  on each tick.
-- **Old logs**: rotation backups (`application.log.1`, …) are hidden by
-  default — *Show old logs* reveals them; *Delete old logs* removes every
-  rotation backup (active logs kept) via `DELETE /api/v1/logs/old`.
-- **Near-real-time tail**: `auto (1s)` streams new lines by fetching only the
-  bytes appended since the last read (`GET …/{name}?since=<offset>`, with
-  `X-Log-Size` / `X-Log-Reset` on rotation). It is purely client-driven, so a
-  closed `/logs` page costs the backend nothing.
-
----
-
-## 4. Transport reliability notes
-
-Two transport-side fixes matter here because they used to surface as admin
-symptoms — a "dead-looking" binding and a dropped second command:
-
-- **Disconnect log routing.** Disconnects are now logged at `ERROR` only
-  when unintentional (broker drop `SERVER`, keepalive timeout `CLIENT`, WS
-  handshake/4xxx/network), and at `INFO` when operator-initiated (`USER`,
-  clean WS close). With the dedicated `error.log`, an unexpected disconnect
-  is immediately visible instead of being buried in `application.log`.
-- **No duplicate callbacks after reconnect.** `CommandSubscriber.onMqttConnected`
-  now **unsubscribes before re-subscribing** on every CONNACK. The HiveMQ
-  async API *adds* a callback per `subscribe` call rather than replacing it,
-  so without this each reconnect stacked another callback — corrupting QoS-1
-  flow control and silently swallowing the second command after a reconnect.
-  Exactly one live callback per topic now. (Covered by
-  `CommandSubscriberTest` reconnect-order tests.)
-
-When either surfaces in production, see [RUNBOOK.md](./RUNBOOK.md) (§ broker
-connectivity, § no events after bootup).
+Only the commands of this list can be run; you cannot type your own here.

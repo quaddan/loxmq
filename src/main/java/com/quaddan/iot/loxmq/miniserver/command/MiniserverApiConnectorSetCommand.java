@@ -39,4 +39,23 @@ public record MiniserverApiConnectorSetCommand(
         @JsonProperty( "input" ) String input,
         @JsonProperty( "value" ) String value)
 {
+    /**
+     * Why this command cannot be sent to the Miniserver, or {@code null} when
+     * it can. See {@link CommandText} for what is checked, and why no more.
+     * The value may be empty, but it must be given: a missing one would be
+     * sent as the word "null".
+     */
+    public String problem()
+    {
+        String problem = CommandText.addressProblem( "virtual_input_text", virtualInputText );
+        if ( problem == null )
+        {
+            problem = CommandText.addressProblem( "function_block", functionBlock );
+        }
+        if ( problem == null )
+        {
+            problem = CommandText.addressProblem( "input", input );
+        }
+        return problem != null ? problem : CommandText.valueProblem( "value", value, true );
+    }
 }

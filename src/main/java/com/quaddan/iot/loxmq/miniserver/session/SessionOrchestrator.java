@@ -17,9 +17,11 @@ import com.quaddan.iot.loxmq.miniserver.crypto.LoxoneCryptoService;
 import com.quaddan.iot.loxmq.miniserver.http.LoxoneJsonParser;
 import com.quaddan.iot.loxmq.miniserver.http.MiniserverHttpClient;
 import com.quaddan.iot.loxmq.miniserver.message.BinaryStatesDecoder;
+import com.quaddan.iot.loxmq.miniserver.message.MessageGate;
 import com.quaddan.iot.loxmq.miniserver.message.MiniserverOutOfServiceEvent;
 import com.quaddan.iot.loxmq.miniserver.state.MiniserverState;
-import com.quaddan.iot.loxmq.transport.MqttMetrics;
+import com.quaddan.iot.loxmq.util.AppThreads;
+import com.quaddan.iot.loxmq.util.logging.LogText;
 import io.quarkus.runtime.Shutdown;
 import jakarta.annotation.PostConstruct;
 import jakarta.enterprise.context.ApplicationScoped;
@@ -31,12 +33,16 @@ import org.jboss.logging.Logger;
 
 import java.net.URI;
 import java.nio.ByteBuffer;
+import java.time.Duration;
 import java.util.Base64;
 import java.util.Optional;
-import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
-import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
@@ -77,18 +83,30 @@ import java.util.concurrent.TimeoutException;
  * Owns the full session lifecycle: the keyexchange + JWT token handshake,
  * the post-token structure-file load, keepalive, token refresh and
  * reconnect scheduling.
+ *
+ * <h3>How a connection lives and ends</h3>
+ * Every call to {@link #connect()} creates one {@code Attempt}; when its
+ * handshake succeeds the same object is the established session. An attempt
+ * ends in exactly one of two ways, decided under a single lock:
+ * <ul>
+ *   <li><b>lost</b> — the Miniserver or the network went away, a handshake
+ *       step failed, or the handshake did not complete before its deadline.
+ *       Whoever notices first (close frame, transport error, the watch
+ *       on the line, deadline) handles it once: state, timers, socket, and the
+ *       reconnection, which is planned right there — it never waits for the
+ *       Miniserver to send anything back;</li>
+ *   <li><b>stopped</b> — the operator disconnected, a newer attempt replaced
+ *       it, or the application is shutting down. Nothing that still arrives
+ *       for it (a late open, a late reply, the Close echo, a reconnect timer)
+ *       can bring it back.</li>
+ * </ul>
+ * The details are next to the "Lifecycle state" fields and in
+ * {@code endLost}.
  */
 @ApplicationScoped
 public class SessionOrchestrator
 {
     private static final Logger LOG = Logger.getLogger( SessionOrchestrator.class );
-
-    /** Dedicated audit logger for inbound-command DISPATCH outcomes
-     *  (SENT / SEND-FAILED / DROP-NOT-RUNNING / DROP-QUEUE-FULL), routed to
-     *  the same {@code commands} file handler that {@code CommandSubscriber}
-     *  uses for the receive-side QUEUED verdict. Correlate the two by the
-     *  command identity. */
-    private static final Logger COMMANDS_LOG = Logger.getLogger( "commands" );
 
     @Inject
     LoxoneConfig                            config;
@@ -115,35 +133,108 @@ public class SessionOrchestrator
     @Inject
     BinaryStatesDecoder                     binaryDecoder;
     @Inject
+    MessageGate                             messageGate;
+    @Inject
     MiniserverState                         miniserverState;
     @Inject
     Event< MiniserverCommandResponseEvent > commandResponseEvent;
     @Inject
     Event< MiniserverConnectedEvent >       miniserverConnectedEvent;
 
-    /** Lazy lookup (cycle-safe, same rationale as KeepAliveScheduler) — used
-     *  only to count {@code queue_full} drops of inbound commands. */
+    /** Lazy lookup (cycle-safe: the keepalive scheduler looks this class up
+     *  the same way) — the keepalive schedule is stopped as soon as a session
+     *  ends. */
     @Inject
-    Instance< MqttMetrics >                 metricsInstance;
+    Instance< KeepAliveScheduler >          keepAliveInstance;
 
-    /** Completion signal for the in-flight handshake — completes on RUNNING. */
-    private volatile CompletableFuture< MiniserverToken > inFlight;
+    // ==========================================================================
+    //  Lifecycle state
+    //  ─────────────────────────────────────────────────────────────────────────
+    //  Many threads have a say in the life of a connection: the WebSocket
+    //  reader (handshake replies, close, error), REST workers (operator
+    //  connect / disconnect), the watch on the line, the reconnect timer and
+    //  the handshake deadline. Three rules keep them from stepping on each
+    //  other:
+    //
+    //    1. Every decision ("is this attempt still alive?", "who handles its
+    //       end?", "is a reconnection planned?") is taken under lifecycleLock.
+    //    2. An attempt ends exactly ONCE: the first report wins and does the
+    //       whole teardown; every later report for the same attempt is a
+    //       no-op.
+    //    3. The lock is never held during I/O (WebSocket connect / send /
+    //       close, HTTP calls) — only around in-memory state changes.
+    // ==========================================================================
 
-    /** Single dedicated worker (bounded queue) that drains inbound MQTT
-     *  commands to the Miniserver, so the broker's network event loop is
-     *  never blocked by the synchronous WS send. See {@link #dispatchInbound}.
-     *  Initialised in {@link #prewarmInjectedBeans()}, torn down in
-     *  {@link #shutdownInboundExecutor()}. */
-    private ThreadPoolExecutor inboundCommandExecutor;
+    private final Object lifecycleLock = new Object();
+
+    /** The latest connection attempt — and, once its handshake succeeded, the
+     *  session it became. Written under {@link #lifecycleLock}. */
+    private volatile Attempt current;
+
+    /** Set at shutdown: no new attempt may start. Guarded by {@link #lifecycleLock}. */
+    private boolean shuttingDown;
+
+    /** The notification, still under way or finished, of the observers told
+     *  that a session was established. {@link #shutdown()} waits a moment
+     *  for it. {@code null} until a first session. */
+    private volatile CompletionStage< MiniserverConnectedEvent > establishedNotification;
+
+    /** The longest {@link #shutdown()} waits for that notification. */
+    private static final long ESTABLISHED_NOTIFICATION_WAIT_MS = 2_000;
+
+    /** {@code loxone.miniserver.security.token.kill-on-close}: a session
+     *  closed on purpose first has its token cancelled on the Miniserver.
+     *  Read once in {@link #prewarmInjectedBeans()}. */
+    private volatile boolean killTokenOnClose = true;
+
+    /** The longest a close waits for the cancellation of the token: the
+     *  request for the hash key, the command and its answer, all together. */
+    static final long TOKEN_CANCEL_WAIT_MS = 2_000;
+
+    private volatile long tokenCancelWaitMs = TOKEN_CANCEL_WAIT_MS;
 
     /**
-     * Holds the LoxAPP3.json content during the post-token steps (between
-     * structure-file fetch / cache load and the status-update subscription
-     * ack). Cleared once {@link SessionState#RUNNING} is reached and the
-     * cache has been refreshed — the in-memory copy can be MB-sized so we
-     * don't keep it around longer than needed.
+     * Logins refused in a row by the Miniserver (code 401). Guarded by
+     * {@code lifecycleLock}. Back to zero when a session is established and
+     * when the operator connects or disconnects.
      */
-    private volatile String pendingLoxApp3;
+    private int loginRefusals;
+
+    /**
+     * From this many refused logins in a row on, the next attempt waits for
+     * {@code loxone.miniserver.reconnect.long-pause}. The first ones are
+     * retried at the usual pace: code 401 also stands for an encrypted request
+     * the Miniserver could not process, which a new attempt cures. A wrong
+     * password is not cured by trying again, and too many failed logins get
+     * the client blocked (close code 4003).
+     */
+    static final int LOGIN_REFUSALS_BEFORE_LONG_PAUSE = 3;
+
+    /**
+     * {@code reason} of a {@code 401} answered to the right password when the
+     * user has to set a new one first — "Communicating with the Miniserver"
+     * (Config 17.3), §"Required password change".
+     */
+    static final String PASSWORD_CHANGE_REQUIRED = "pwdChangeRequired";
+
+    /**
+     * Is {@code code} one of the answers of the Multi-Factor Authentication:
+     * {@code 460} to {@code 466} in place of the token, {@code 467} for a
+     * login with the password alone — "Communicating with the Miniserver"
+     * (Config 17.3), §"Multi-Factor Authentication", "Return codes".
+     */
+    static boolean isLoginCodeAnswer( String code )
+    {
+        if ( code == null || code.length() != 3 || !code.chars().allMatch( Character::isDigit ) )
+        {
+            return false;
+        }
+        int value = Integer.parseInt( code );
+        return value >= 460 && value <= 467;
+    }
+
+    /** Fires the handshake deadline of the attempt in progress. */
+    private ScheduledExecutorService handshakeWatchdog;
 
     /**
      * Pre-warm injected beans whose first lazy access would otherwise land
@@ -151,14 +242,18 @@ public class SessionOrchestrator
      * scheduler). ArC's @{@link io.quarkus.runtime.Startup} only forces
      * client-proxy creation; the delegate (with its @Inject fields resolved)
      * is materialised on first method call. When that first method call
-     * happens on the WS reader thread in dev mode, the classloader context
-     * is sometimes flaky and the injection throws
-     * "Error injecting LoxoneConfig".
+     * happens on a thread that carries the JDK's class loader as context
+     * class loader, the injection throws "Error injecting LoxoneConfig" (the
+     * Java version only — see {@link AppThreads} for the cause).
+     *
+     * <p>{@link AppThreads} now removes the cause: the WebSocket callbacks
+     * and our own threads always see the program's class loader. This
+     * pre-warm stays as a second layer.
      *
      * <p>This {@code @PostConstruct} runs when SessionOrchestrator itself is
      * first invoked — which is always either {@code Application.onStart}
      * (Quarkus Main Thread, auto-connect path) or
-     * {@code ManagementResource.connect} (Quarkus REST worker, manual
+     * {@code SessionResource.connect} (Quarkus REST worker, manual
      * trigger). Both are sane Quarkus threads. By touching the downstream
      * beans here, we force their delegate creation on the calling thread,
      * before any WS callback can hit them.
@@ -176,32 +271,112 @@ public class SessionOrchestrator
         loxApp3Cache.directoryPath();
         reconnectScheduler.attemptCount();
         tokenRefreshScheduler.isRefreshPending();
+        keepAliveInstance.get().isScheduled();
         binaryDecoder.toString();           // forces ArC to materialise the BinaryStatesDecoder delegate
-        LOG.debug( "SessionOrchestrator pre-warmed downstream beans (LoxApp3Cache, ReconnectScheduler, TokenRefreshScheduler, BinaryStatesDecoder)" );
+        messageGate.enforcing();
+        LOG.debug( "SessionOrchestrator pre-warmed downstream beans (LoxApp3Cache, ReconnectScheduler, "
+                   + "TokenRefreshScheduler, KeepAliveScheduler, BinaryStatesDecoder, MessageGate)" );
 
-        // Bounded single-thread executor for inbound command dispatch — keeps
-        // the synchronous (up-to-5s) WS send off the broker's network event
-        // loop and preserves FIFO command order. Overflow → AbortPolicy
-        // (default) → RejectedExecutionException, caught in dispatchInbound().
-        int cap = Math.max( 1, config.transport().security().inboundQueueCapacity() );
-        inboundCommandExecutor = new ThreadPoolExecutor(
-                1, 1, 0L, TimeUnit.MILLISECONDS,
-                new ArrayBlockingQueue<>( cap ),
-                r ->
-                {
-                    Thread t = new Thread( r, "loxone-inbound-cmd" );
-                    t.setDaemon( true );
-                    return t;
-                } );
-        LOG.infof( "Inbound command dispatcher armed — single worker, bounded queue capacity=%d", ( Integer ) cap );
+        handshakeWatchdog = Executors.newSingleThreadScheduledExecutor( AppThreads.daemon( "loxone-handshake-watchdog" ) );
+
+        killTokenOnClose = config.miniserver().security().token().killOnClose();
     }
 
-    @Shutdown
-    void shutdownInboundExecutor()
+    /** Switches the cancellation of the token at close on or off — for the
+     *  tests: the setting itself is read once, at start-up. A method, not a
+     *  field: the tests hold a proxy of this bean. */
+    void killTokenOnClose( boolean enabled )
     {
-        if ( inboundCommandExecutor != null )
+        killTokenOnClose = enabled;
+    }
+
+    /** How long a close waits for the cancellation of the token — for the tests. */
+    void tokenCancelWait( Duration wait )
+    {
+        tokenCancelWaitMs = wait.toMillis();
+    }
+
+    /**
+     * Application shutdown: stop every timer, cancel the token on the
+     * Miniserver (it will not be used again — see {@link #cancelTokenOf}),
+     * then close the Miniserver connection with a proper Close frame instead
+     * of letting the process exit drop the TCP socket. The attempt is marked
+     * stopped first, so the Close that comes back cannot plan a reconnection.
+     */
+    @Shutdown
+    void shutdown()
+    {
+        awaitEstablishedNotification();
+
+        Attempt         attempt;
+        MiniserverToken token = null;
+        synchronized ( lifecycleLock )
         {
-            inboundCommandExecutor.shutdownNow();
+            shuttingDown = true;
+            attempt      = current;
+            if ( attempt != null )
+            {
+                if ( killTokenOnClose && attempt.established && attempt.outcome == Outcome.OPEN )
+                {
+                    token = tracker.token().orElse( null );
+                }
+                attempt.outcome = Outcome.STOPPED;
+                cancelDeadline( attempt );
+            }
+            reconnectScheduler.cancel();
+            stopSessionTimers();
+        }
+        if ( attempt != null )
+        {
+            if ( token != null )
+            {
+                cancelTokenOf( attempt, token );
+            }
+            try
+            {
+                if ( webSocket.isOpen() )
+                {
+                    LOG.info( "Closing the Miniserver connection (application shutdown)" );
+                }
+                webSocket.close( attempt, "loxmq is shutting down" );
+            }
+            catch ( RuntimeException e )
+            {
+                LOG.debugf( "Miniserver connection could not be closed cleanly at shutdown: %s", LogText.reason( e ) );
+            }
+        }
+        if ( handshakeWatchdog != null )
+        {
+            handshakeWatchdog.shutdownNow();
+        }
+    }
+
+    /**
+     * Lets the observers told that a session was established finish their
+     * work (index the structure file, publish it) before the application
+     * goes on stopping. An observer still running once the container is gone
+     * fails, and leaves an ERROR line in the log at every such stop. Bounded:
+     * a stop never waits more than {@value #ESTABLISHED_NOTIFICATION_WAIT_MS} ms
+     * for it. Called without {@code lifecycleLock}.
+     */
+    private void awaitEstablishedNotification()
+    {
+        CompletionStage< MiniserverConnectedEvent > notification = establishedNotification;
+        if ( notification == null )
+        {
+            return;
+        }
+        try
+        {
+            notification.toCompletableFuture().get( ESTABLISHED_NOTIFICATION_WAIT_MS, TimeUnit.MILLISECONDS );
+        }
+        catch ( InterruptedException e )
+        {
+            Thread.currentThread().interrupt();
+        }
+        catch ( ExecutionException | TimeoutException | RuntimeException e )
+        {
+            LOG.debugf( "Observers of the established session did not finish cleanly before shutdown: %s", e.toString() );
         }
     }
 
@@ -213,42 +388,138 @@ public class SessionOrchestrator
      * Kick off the handshake. Returns immediately with a future that completes
      * when {@link SessionState#RUNNING} is reached, or fails with a
      * {@link SessionException} on any error.
+     *
+     * <p>Called while a session is established, it replaces that session by a
+     * fresh one. Called while a handshake is already in progress, it is
+     * refused.
      */
     public CompletableFuture< MiniserverToken > connect()
     {
-        if ( inFlight != null && !inFlight.isDone() )
-        {
-            return CompletableFuture.failedFuture(
-                    new SessionException( "Session handshake already in progress" ) );
-        }
-        inFlight = new CompletableFuture<>();
+        return startAttempt( null );
+    }
 
+    /**
+     * Start a connection attempt.
+     *
+     * @param reconnectOf when the call comes from the reconnect timer: the
+     *                    lost attempt that planned it. The timer is honoured
+     *                    only if that attempt is still the latest one and is
+     *                    still waiting to be retried — an operator connect or
+     *                    disconnect in the meantime makes it void.
+     */
+    private CompletableFuture< MiniserverToken > startAttempt( Attempt reconnectOf )
+    {
+        // What must be in place before anything is attempted. A failure here
+        // needs the operator (bootstrap not run, unusable address), so it is
+        // reported but never retried automatically.
+        String prerequisite = null;
+        URI    uri          = null;
         if ( !crypto.hasPublicKey() )
         {
-            return failNow( "Public key not loaded — run bootstrap (POST /api/v1/bootstrap) before connecting" );
+            prerequisite = "Public key not loaded — run bootstrap (POST /api/v1/bootstrap) before connecting";
+        }
+        else
+        {
+            try
+            {
+                Endpoint endpoint = endpointResolver.wsEndpoint();
+                uri = endpoint.toUri();
+            }
+            catch ( RuntimeException e )
+            {
+                prerequisite = "Miniserver WebSocket address is not usable: " + LogText.reason( e );
+            }
+        }
+
+        Attempt attempt = new Attempt();
+        synchronized ( lifecycleLock )
+        {
+            if ( shuttingDown )
+            {
+                return refused( "loxmq is shutting down" );
+            }
+            Attempt previous = current;
+            if ( reconnectOf != null && ( previous != reconnectOf || reconnectOf.outcome != Outcome.LOST ) )
+            {
+                LOG.debug( "Reconnect timer fired for a connection that was replaced or stopped — ignored" );
+                return refused( "Reconnect no longer wanted" );
+            }
+            if ( previous != null && previous.outcome == Outcome.OPEN && !previous.established )
+            {
+                return refused( "Session handshake already in progress" );
+            }
+            if ( prerequisite != null )
+            {
+                // Nothing was started: an established session is left alone.
+                if ( previous == null || previous.outcome != Outcome.OPEN )
+                {
+                    tracker.fail( prerequisite );
+                }
+                return refused( prerequisite );
+            }
+
+            // This attempt takes over: whatever came before is over, and so
+            // are its timers. Late callbacks of the previous attempt are
+            // ignored from here on.
+            if ( previous != null )
+            {
+                previous.outcome = Outcome.STOPPED;
+                cancelDeadline( previous );
+            }
+            stopSessionTimers();
+
+            current = attempt;
+            if ( reconnectOf != null )
+            {
+                // Fired by the reconnect timer: the backoff ladder goes on.
+                LOG.info( "Reconnect attempt — connecting" );
+            }
+            else
+            {
+                // Asked by the operator (or at start-up): any pending
+                // automatic attempt is void, and the backoff starts afresh.
+                reconnectScheduler.reset();
+                loginRefusals = 0;
+            }
+            tracker.transition( SessionState.CONNECTING );
+            armDeadline( attempt );
         }
 
         try
         {
-            Endpoint endpoint = endpointResolver.wsEndpoint();
-            URI      uri      = endpoint.toUri();
-            tracker.transition( SessionState.CONNECTING );
-            // Capture the current inFlight in the listener so any delayed
-            // callbacks from a previous WS attempt won't poison this one.
-            webSocket.connect( uri, new HandshakeListener( inFlight ) );
-            // onOpen will fire from inside connect() (or shortly after) and
-            // continue the handshake. The future completes asynchronously.
+            // A fresh AES key, IV and salt for this connection (the Miniserver
+            // learns them through the keyexchange sent from onOpen).
+            crypto.renewSessionKey();
+            // onOpen fires from inside connect() and continues the handshake;
+            // the future completes asynchronously.
+            webSocket.connect( uri, attempt );
         }
-        catch ( SessionException e )
+        catch ( RuntimeException e )
         {
-            return failNow( e.getMessage() );
+            // Not reachable, refused, timed out… — typical while the
+            // Miniserver reboots. Retried with the usual backoff.
+            endLost( attempt, Phase.CONNECT, LogText.reason( e ),
+                     e instanceof SessionException ? e.getCause() : e,
+                     LoxoneCloseCode.ReconnectPolicy.NORMAL, Teardown.ABORT );
         }
-        return inFlight;
+        return attempt.future;
+    }
+
+    private static CompletableFuture< MiniserverToken > refused( String reason )
+    {
+        return CompletableFuture.failedFuture( new SessionException( reason ) );
     }
 
     /**
      * Convenience: connect and synchronously wait for completion. Used by the
      * REST endpoint to translate the async handshake into a 200/502 response.
+     *
+     * <p>If the caller's patience runs out first, the attempt is stopped like
+     * an operator disconnect (no automatic retry). Callers that want the
+     * automatic retry to take over wait a little longer than
+     * {@code loxone.miniserver.connection.ws.handshake-timeout}: the
+     * orchestrator's own deadline then fails the attempt first and plans the
+     * reconnection.
      */
     public MiniserverToken connectAndWait( long timeoutSeconds )
     {
@@ -268,7 +539,7 @@ public class SessionOrchestrator
             {
                 throw se;
             }
-            throw new SessionException( "Handshake failed: " + cause.getMessage(), cause );
+            throw new SessionException( "Handshake failed: " + LogText.reason( cause ), cause );
         }
         catch ( InterruptedException e )
         {
@@ -278,73 +549,371 @@ public class SessionOrchestrator
     }
 
     /**
+     * How long a caller should wait in {@link #connectAndWait} to let the
+     * orchestrator's own handshake deadline decide first (see there).
+     */
+    public long handshakeWaitSeconds()
+    {
+        return config.miniserver().connection().ws().handshakeTimeout().toSeconds() + 5;
+    }
+
+    /**
      * Callback fired by {@link ReconnectScheduler} when its backoff timer
-     * elapses. Re-runs {@link #connect()} fire-and-forget; if the new
-     * attempt also fails, our {@code onClose} will be called again and the
-     * scheduler will roll over to the next backoff step. The cycle stops
-     * when the policy becomes {@link LoxoneCloseCode.ReconnectPolicy#DO_NOT_RECONNECT}
-     * or when an attempt reaches RUNNING (which calls
+     * elapses, for the attempt that planned it. Starts a new attempt
+     * fire-and-forget; if that one fails too, its own failure plans the next
+     * backoff step. The cycle stops when the policy becomes
+     * {@link LoxoneCloseCode.ReconnectPolicy#DO_NOT_RECONNECT} or when an
+     * attempt reaches RUNNING (which calls
      * {@link ReconnectScheduler#notifySuccess()}).
      */
-    void doReconnect()
+    private void doReconnect( Attempt lost )
     {
-        LOG.info( "Reconnect attempt — calling connect()" );
+        startAttempt( lost );
+    }
+
+    /**
+     * The session goes down and STAYS down until the next connect. Its token
+     * is left as it is: this is the close of a session that is about to be
+     * opened again (a forced reconnect), or of one that was never established
+     * (a connect that gave up waiting).
+     *
+     * @see #disconnectAndCancelToken(String)
+     */
+    public void disconnect( String reason )
+    {
+        stop( reason, false );
+    }
+
+    /**
+     * Operator-initiated disconnect: the session goes down, stays down until
+     * the next connect, and leaves nothing behind — its token is cancelled on
+     * the Miniserver first, unless
+     * {@code loxone.miniserver.security.token.kill-on-close} says otherwise.
+     *
+     * @return what became of the cancellation
+     */
+    public TokenCancellation disconnectAndCancelToken( String reason )
+    {
+        if ( !killTokenOnClose )
+        {
+            stop( reason, false );
+            return TokenCancellation.NOT_ASKED;
+        }
+        return stop( reason, true );
+    }
+
+    /**
+     * Ends the current attempt on purpose.
+     *
+     * <p>The attempt is marked stopped and the state becomes CLOSED at once,
+     * BEFORE anything is sent or closed: the Close frame the Miniserver sends
+     * back, a late onOpen, a reconnect timer about to fire — none of them can
+     * bring the session back. Only then is the token cancelled (when asked
+     * for, and when a session was established), and the socket closed.
+     */
+    private TokenCancellation stop( String reason, boolean cancelToken )
+    {
+        Attempt         attempt;
+        MiniserverToken token = null;
+        synchronized ( lifecycleLock )
+        {
+            attempt = current;
+            if ( attempt != null )
+            {
+                if ( cancelToken && attempt.established && attempt.outcome == Outcome.OPEN )
+                {
+                    // Read now: the transition below makes the tracker forget it.
+                    token = tracker.token().orElse( null );
+                }
+                attempt.outcome = Outcome.STOPPED;
+                cancelDeadline( attempt );
+            }
+            reconnectScheduler.reset();
+            loginRefusals = 0;
+            stopSessionTimers();
+            tracker.transition( SessionState.CLOSED );
+        }
+
+        TokenCancellation cancellation = !cancelToken ? TokenCancellation.NOT_ASKED
+                                         : token == null ? TokenCancellation.NO_SESSION
+                                                         : cancelTokenOf( attempt, token );
+        if ( attempt != null )
+        {
+            webSocket.close( attempt, reason );
+            if ( !attempt.future.isDone() )
+            {
+                attempt.future.completeExceptionally( new SessionException( "Disconnected: " + reason ) );
+            }
+        }
+        else
+        {
+            webSocket.close( reason );
+        }
+        return cancellation;
+    }
+
+    /**
+     * Invoked by {@link KeepAliveScheduler} when a {@code keepalive} could
+     * not even be written to the connection: the transport is broken.
+     *
+     * <p>(A Miniserver that vanishes without closing anything is not found
+     * out here — a write to such a connection succeeds. The transport watches
+     * the line and reports that case through {@code onClose} with code 1006,
+     * see {@link MiniserverWebSocket#watchSilence}.)
+     *
+     * <p>Tears the session down and schedules a reconnect (NORMAL backoff —
+     * no close code is available). No-op unless a session is established: an
+     * operator close, a handshake in progress or a reconnection already
+     * planned own the lifecycle.
+     */
+    public void onConnectionDead( String reason )
+    {
+        Attempt attempt = current;
+        if ( attempt == null || !attempt.established || attempt.outcome != Outcome.OPEN )
+        {
+            return;
+        }
+        LOG.warnf( "Miniserver connection broken (%s) — tearing down and scheduling reconnect", reason );
+        // The peer does not answer any more: drop the socket at once instead
+        // of waiting for a Close reply that will not come.
+        endLost( attempt, Phase.ESTABLISHED, "connection broken: " + reason, null,
+                 LoxoneCloseCode.ReconnectPolicy.NORMAL, Teardown.ABORT );
+    }
+
+    // ==========================================================================
+    //  The single way a connection ends unexpectedly
+    // ==========================================================================
+
+    /** How an {@link Attempt} stands. */
+    private enum Outcome
+    {
+        /** Handshake in progress, or session established. */
+        OPEN,
+        /** Lost, or its handshake failed. Handled: the reconnection is
+         *  planned (unless the policy forbids one). */
+        LOST,
+        /** Ended on purpose — operator disconnect, replaced by a newer
+         *  attempt, application shutdown. Nothing may be planned for it. */
+        STOPPED
+    }
+
+    /** Which phase a failure report applies to. */
+    private enum Phase
+    {
+        /** Whatever the attempt was doing (a close, a transport error). */
+        ANY,
+        /** The WebSocket could not even be opened — the ordinary failure
+         *  while the Miniserver is down. Handled like {@link #ANY}, but
+         *  logged at INFO: it repeats at every retry. */
+        CONNECT,
+        /** Only while the handshake is in progress (a step failed, the
+         *  deadline passed). */
+        HANDSHAKE,
+        /** Only once the session is established (a keepalive that could
+         *  not be written). */
+        ESTABLISHED
+    }
+
+    /** What to do with the socket once the attempt is marked lost. */
+    private enum Teardown
+    {
+        /** Nothing: the peer closed it. */
+        NONE,
+        /** Closing handshake — the peer is alive and just answered. */
+        CLOSE,
+        /** Drop it at once — the peer is silent or the transport is broken. */
+        ABORT
+    }
+
+    /**
+     * The connection of {@code attempt} is lost, or its handshake failed.
+     *
+     * <p>Handled exactly once: the first report wins, does the whole teardown
+     * and plans the reconnection; any later report for the same attempt (the
+     * Close frame that follows our own close, a second error for the same
+     * loss, the watch on the line arriving after the transport error…)
+     * returns {@code false} and changes nothing. The reconnection therefore
+     * never depends on the Miniserver sending anything back.
+     *
+     * @param error      what goes to {@code lastError} — for an established
+     *                   session, why it was lost — and to the caller of
+     *                   {@link #connect()} when the handshake was not finished
+     * @param basePolicy policy implied by the report (close code, or NORMAL);
+     *                   upgraded by {@link #effectivePolicy}
+     * @return {@code true} when this call handled the loss
+     */
+    private boolean endLost( Attempt attempt, Phase phase, String error, Throwable cause,
+                             LoxoneCloseCode.ReconnectPolicy basePolicy, Teardown teardown )
+    {
+        synchronized ( lifecycleLock )
+        {
+            if ( attempt.outcome != Outcome.OPEN )
+            {
+                return false;
+            }
+            boolean wasEstablished = attempt.established;
+            if ( ( phase == Phase.HANDSHAKE && wasEstablished ) || ( phase == Phase.ESTABLISHED && !wasEstablished ) )
+            {
+                return false;
+            }
+
+            attempt.outcome = Outcome.LOST;
+            cancelDeadline( attempt );
+            // The session is gone: no point keeping the daily token refresh
+            // or the keepalive alive while waiting for the reconnection. The
+            // next successful handshake re-arms both.
+            stopSessionTimers();
+
+            if ( wasEstablished )
+            {
+                tracker.lost( error );
+            }
+            else
+            {
+                if ( phase == Phase.CONNECT )
+                {
+                    // The Miniserver cannot be reached: ordinary during an
+                    // outage and repeated at every retry, so INFO — warn.log
+                    // is not filled with one line per attempt. Whoever asked
+                    // for the connection (start-up, REST) reports the failure
+                    // itself; the loss of a session was reported when it
+                    // happened.
+                    LOG.infof( "Connection attempt failed: %s", error );
+                }
+                else
+                {
+                    LOG.warnf( "Handshake FAILED: %s", error );
+                }
+                tracker.fail( error );
+            }
+
+            // No close frame ⇒ no close code ⇒ NORMAL exponential backoff;
+            // effectivePolicy() upgrades it to the fixed out-of-service
+            // cadence while a Miniserver reboot is pending (the retries then
+            // fail with "connection refused", not with a 4009 close).
+            attempt.plannedPolicy = effectivePolicy( basePolicy );
+            reconnectScheduler.scheduleReconnect( () -> doReconnect( attempt ), attempt.plannedPolicy );
+        }
+
         try
         {
-            connect();
+            switch ( teardown )
+            {
+                case CLOSE -> webSocket.close( attempt, "handshake failed" );
+                case ABORT -> webSocket.abort( attempt );
+                case NONE ->
+                {
+                }
+            }
         }
-        catch ( SessionException e )
+        catch ( RuntimeException e )
         {
-            LOG.warnf( "Reconnect attempt failed immediately: %s", e.getMessage() );
-            // The orchestrator's connect() returns a future that fails
-            // synchronously only if the prerequisites are missing (e.g.
-            // public key unloaded). For those we don't reschedule — the
-            // operator has to fix the config.
+            LOG.debugf( "Socket teardown after a lost connection failed: %s", LogText.reason( e ) );
+        }
+
+        if ( !attempt.future.isDone() )
+        {
+            attempt.future.completeExceptionally( cause != null
+                                                  ? new SessionException( error, cause )
+                                                  : new SessionException( error ) );
+        }
+        return true;
+    }
+
+    /**
+     * A WebSocket close code that arrives AFTER the loss was already handled
+     * can tell more about its reason (login blocked, user disabled,
+     * Miniserver going out of service…). The reconnection that was planned is
+     * then re-planned under the policy of that code — without counting a new
+     * attempt.
+     */
+    private void refinePlan( Attempt attempt, int statusCode, LoxoneCloseCode lcc )
+    {
+        if ( lcc.policy() == LoxoneCloseCode.ReconnectPolicy.NORMAL )
+        {
+            return;     // nothing more specific than what was planned
+        }
+        synchronized ( lifecycleLock )
+        {
+            if ( attempt != current || attempt.outcome != Outcome.LOST )
+            {
+                return;     // stopped or replaced meanwhile
+            }
+            if ( attempt.plannedPolicy == LoxoneCloseCode.ReconnectPolicy.DO_NOT_RECONNECT )
+            {
+                return;     // waits for the operator: no close code plans a retry in its place
+            }
+            LoxoneCloseCode.ReconnectPolicy refined = effectivePolicy( lcc.policy() );
+            if ( refined == attempt.plannedPolicy )
+            {
+                return;
+            }
+            LOG.infof( "Close code %d (%s) says more than the failure already handled — reconnection re-planned (%s → %s)",
+                       ( Integer ) statusCode, lcc, attempt.plannedPolicy, refined );
+            attempt.plannedPolicy = refined;
+            reconnectScheduler.replan( () -> doReconnect( attempt ), refined );
         }
     }
 
-    public void disconnect( String reason )
+    /** Stop the timers that only make sense while a session is established.
+     *  Non-blocking; safe under {@link #lifecycleLock}. */
+    private void stopSessionTimers()
     {
-        // Operator-initiated disconnect: cancel any pending reconnect schedule
-        // FIRST so the backoff doesn't fire a stray connect right after the
-        // operator asked for the session to stay down. Also cancel the token
-        // refresh — the session is going away.
-        reconnectScheduler.cancel();
         tokenRefreshScheduler.cancel();
-        webSocket.close( reason );
-        tracker.transition( SessionState.CLOSED );
-        if ( inFlight != null && !inFlight.isDone() )
+        try
         {
-            inFlight.completeExceptionally( new SessionException( "Disconnected: " + reason ) );
+            keepAliveInstance.get().cancel();
+        }
+        catch ( RuntimeException e )
+        {
+            LOG.debugf( "Keepalive schedule could not be cancelled: %s", LogText.reason( e ) );
+        }
+    }
+
+    // ---------- handshake deadline ----------
+
+    /** Caller holds {@link #lifecycleLock}. */
+    private void armDeadline( Attempt attempt )
+    {
+        Duration timeout = config.miniserver().connection().ws().handshakeTimeout();
+        if ( timeout == null || timeout.isZero() || timeout.isNegative() )
+        {
+            return;     // misconfigured to "none": better no deadline than an attempt that fails at once, forever
+        }
+        try
+        {
+            attempt.deadline = handshakeWatchdog.schedule( () -> onHandshakeDeadline( attempt, timeout ),
+                                                           timeout.toMillis(), TimeUnit.MILLISECONDS );
+        }
+        catch ( RejectedExecutionException stopping )
+        {
+            LOG.debug( "Handshake watchdog is shut down — no deadline armed" );
+        }
+    }
+
+    /** Caller holds {@link #lifecycleLock}. */
+    private void cancelDeadline( Attempt attempt )
+    {
+        ScheduledFuture< ? > deadline = attempt.deadline;
+        attempt.deadline = null;
+        if ( deadline != null )
+        {
+            deadline.cancel( false );
         }
     }
 
     /**
-     * Invoked by the keepalive watchdog ({@link KeepAliveScheduler}) when the
-     * Miniserver link is judged dead even though the WebSocket layer never
-     * reported {@code onClose}/{@code onError} — the classic half-open TCP
-     * case after a Miniserver reboot that left no RST, or a keepalive send
-     * that failed outright.
-     *
-     * <p>Tears the session down and schedules a reconnect (NORMAL backoff —
-     * no close code is available). No-op unless the session is currently
-     * {@link SessionState#RUNNING}: an operator close
-     * ({@link SessionState#CLOSED}) or an in-flight reconnect already owns the
-     * lifecycle, and the scheduler's single-in-flight guard would collapse a
-     * double trigger anyway.
+     * The attempt did not reach RUNNING in time. Without this deadline a
+     * Miniserver that accepts the connection and then stays silent would
+     * leave the session stuck half-way through its handshake for good: no
+     * close, no error, nothing to trigger a retry — and every later connect
+     * refused as "already in progress".
      */
-    public void onConnectionDead( String reason )
+    private void onHandshakeDeadline( Attempt attempt, Duration timeout )
     {
-        if ( tracker.state() != SessionState.RUNNING )
-        {
-            return;
-        }
-        LOG.warnf( "Miniserver link declared dead (%s) — tearing down and scheduling reconnect", reason );
-        webSocket.close( "link dead: " + reason );
-        tokenRefreshScheduler.cancel();
-        tracker.transition( SessionState.DISCONNECTED );
-        reconnectScheduler.scheduleReconnect( this::doReconnect,
-                                              effectivePolicy( LoxoneCloseCode.ReconnectPolicy.NORMAL ) );
+        endLost( attempt, Phase.HANDSHAKE,
+                 "Handshake not completed after " + timeout + " — the Miniserver stopped answering",
+                 null, LoxoneCloseCode.ReconnectPolicy.NORMAL, Teardown.ABORT );
     }
 
     // ==========================================================================
@@ -366,7 +935,10 @@ public class SessionOrchestrator
      * Arm the OUT_OF_SERVICE reconnect cadence. Observes the Miniserver's
      * documented out-of-service indicator (the same event
      * {@code OutOfServiceMqttReconnector} uses for the MQTT side). Synchronous
-     * so the latch is set before the WS close for the same event is handled.
+     * so the latch is set before the WS close for the same event is handled —
+     * which is why {@code BinaryStatesDecoder} fires this event with
+     * {@code fire()} in addition to {@code fireAsync()}: a {@code fireAsync}
+     * alone never reaches an {@code @Observes} method.
      */
     void onOutOfService( @Observes MiniserverOutOfServiceEvent event )
     {
@@ -391,132 +963,337 @@ public class SessionOrchestrator
         return base;
     }
 
+    /** True between a Miniserver out-of-service notice and the next RUNNING —
+     *  while it is set, reconnects use the fixed out-of-service cadence. */
+    public boolean isOutOfServicePending()
+    {
+        return outOfServiceLatch;
+    }
+
     // ==========================================================================
-    //  State machine — driven by WebSocket callbacks
+    //  One connection attempt — driven by WebSocket callbacks
     // ==========================================================================
 
     /**
-     * Per-handshake-attempt listener. Captures the {@code inFlight} future
-     * of the attempt that constructed it so that <i>stale</i> callbacks
-     * (from a previously-closed WS that fires its {@code onClose} after the
-     * orchestrator has already moved on to a new attempt) don't poison the
-     * new attempt.
+     * One connection attempt and, once its handshake succeeded, the session
+     * it became. It is also the listener of its own WebSocket, so every
+     * callback knows which attempt it belongs to.
      *
-     * <p>Observed in production: a clean
-     * {@code disconnect → connect} sequence racing with the JDK WS reader
-     * thread's delayed {@code onClose} → the old listener saw
-     * {@code inFlight} pointing at the NEW future (not yet done) and called
-     * {@code failHandshake("WS closed during handshake")} on it, killing
-     * the fresh attempt with the previous attempt's close code.
-     *
-     * <p>The fix is structural: each listener references its OWN
-     * {@code myInFlight} (captured at construction). A stale callback now
-     * either:
-     * <ul>
-     *   <li>sees its {@code myInFlight} already done (succeeded or failed
-     *       by a prior code path) — ignore the callback, or</li>
-     *   <li>sees {@code myInFlight != inFlight} (orchestrator started a new
-     *       attempt with a different future) — also ignore.</li>
-     * </ul>
+     * <p>As soon as the attempt is no longer {@link Outcome#OPEN} — lost,
+     * stopped by the operator, replaced by a newer attempt — its callbacks do
+     * nothing more: a frame, a close or an error that arrives late can
+     * neither disturb the attempt that followed nor bring a stopped session
+     * back.
      */
-    private class HandshakeListener implements MiniserverWebSocket.Listener
+    private final class Attempt implements MiniserverWebSocket.Listener
     {
-        private final CompletableFuture< MiniserverToken > myInFlight;
+        /** Completes with the token when RUNNING is reached, or fails. */
+        final CompletableFuture< MiniserverToken > future = new CompletableFuture<>();
 
-        HandshakeListener( CompletableFuture< MiniserverToken > myInFlight )
+        // Written under lifecycleLock; volatile so that the frame callbacks
+        // can read them without taking the lock.
+        volatile Outcome      outcome     = Outcome.OPEN;
+        volatile boolean      established = false;
+        /** The handshake step this attempt is waiting on. */
+        volatile SessionState step        = SessionState.CONNECTING;
+
+        /** Policy the reconnection was planned with, once LOST. Guarded by lifecycleLock. */
+        LoxoneCloseCode.ReconnectPolicy plannedPolicy;
+        /** Handshake deadline timer. Guarded by lifecycleLock. */
+        ScheduledFuture< ? >            deadline;
+
+        /** Token acquired by this attempt (reader thread only). */
+        private MiniserverToken token;
+
+        /**
+         * How the Miniserver reacts to the cancellation of this session's
+         * token, while {@link #cancelTokenOf} waits for it: a reply, or the
+         * end of the connection. {@code null} when nothing is awaited.
+         */
+        volatile CompletableFuture< CancelEnd > cancelReply;
+
+        /**
+         * LoxAPP3.json content between its fetch / cache load and RUNNING
+         * (reader thread only). Dropped once RUNNING is reached — it can be
+         * MB-sized and downstream publishers reload it from the disk cache.
+         */
+        private String pendingLoxApp3;
+
+        // ---------- helpers ----------
+
+        /**
+         * Move this attempt to its next handshake step — unless it has ended
+         * meanwhile, in which case nothing changes and the caller must stop.
+         * Check and transition are one indivisible step, so a handshake reply
+         * can never overwrite the state set by an operator disconnect or by
+         * a failure handled on another thread.
+         *
+         * @param firstUnderLock optional action applied just before the
+         *                       transition, under the same lock
+         */
+        private boolean advance( SessionState next, Runnable firstUnderLock )
         {
-            this.myInFlight = myInFlight;
+            synchronized ( lifecycleLock )
+            {
+                if ( outcome != Outcome.OPEN )
+                {
+                    return false;
+                }
+                if ( firstUnderLock != null )
+                {
+                    firstUnderLock.run();
+                }
+                step = next;
+                tracker.transition( next );
+                return true;
+            }
+        }
+
+        private boolean advance( SessionState next )
+        {
+            return advance( next, null );
+        }
+
+        /** Send a handshake frame on THIS attempt's connection. */
+        private void send( String frame )
+        {
+            webSocket.sendText( this, frame );
+        }
+
+        /** The handshake of this attempt failed on a reply we could read: the
+         *  Miniserver is alive, so the socket is closed politely. */
+        private void fail( String reason, Throwable cause )
+        {
+            endLost( this, Phase.HANDSHAKE, reason, cause,
+                     LoxoneCloseCode.ReconnectPolicy.NORMAL, Teardown.CLOSE );
         }
 
         /**
-         * True if this callback belongs to a PREVIOUS attempt (the orchestrator
-         * has moved on to a new {@code inFlight} future) and should be ignored.
+         * The Miniserver answered the token request with a refusal — spec
+         * §"What can go wrong?" / §"Error-Codes": {@code 401} invalid user
+         * name or password, {@code 423} the user is disabled. Since 17.2,
+         * {@code 460} to {@code 467}: the user needs a login code
+         * (§"Multi-Factor Authentication"). Since 17.3, {@code 401} with the
+         * reason {@code pwdChangeRequired}: the password is the right one but
+         * has to be changed first (§"Required password change").
          *
-         * <p>Note: we deliberately do NOT consider {@code myInFlight.isDone()}
-         * as a staleness criterion. The handshake-failure path
-         * ({@link #failHandshake}) completes the future exceptionally and
-         * THEN closes the WS — the subsequent {@code onClose} arrives with
-         * {@code myInFlight.isDone() == true} but is still THIS attempt's
-         * legitimate close callback. It must run so the reconnect scheduler
-         * can pick up the policy from the close code.
+         * <p>A refusal is not cured by trying again, and every attempt is one
+         * more failed login on the Miniserver, which ends up blocking the
+         * client. So: a disabled user is not retried (as for close code
+         * 4006); a 401 is retried at the usual pace only
+         * {@link #LOGIN_REFUSALS_BEFORE_LONG_PAUSE} times in a row, then at
+         * the long pause.
          *
-         * <p>Earlier versions added {@code isDone()} to the check defensively,
-         * which had the unintended effect of suppressing the reconnect schedule
-         * after every failHandshake — manifested as "auto-connect failed and
-         * the binding never retried".
+         * <p>A login that needs a code, or a new password, waits for a person
+         * as well and is not retried either. With a code there is one more
+         * reason: each attempt makes the Miniserver send a login code to the
+         * e-mail address of the user, as soon as the previous code has
+         * expired — a program that keeps trying fills a mailbox.
+         *
+         * @param miniserverReason the {@code reason} of the reply, empty when
+         *                         it carries none
          */
-        private boolean isStale()
+        private void loginRefused( String code, String miniserverReason )
         {
-            return myInFlight != inFlight;
+            boolean                         disabled = "423".equals( code );
+            boolean                         needsCode   = isLoginCodeAnswer( code );
+            boolean                         newPassword = "401".equals( code )
+                                                          && PASSWORD_CHANGE_REQUIRED.equals( miniserverReason );
+            boolean                         waitsForAPerson = disabled || needsCode || newPassword;
+            LoxoneCloseCode.ReconnectPolicy policy;
+            int                             refusals;
+            synchronized ( lifecycleLock )
+            {
+                if ( outcome != Outcome.OPEN )
+                {
+                    return;     // this attempt is over already: nothing to count
+                }
+                refusals = ++loginRefusals;
+                // The Miniserver answered a login: whatever restart was
+                // announced is over. The pace chosen here must not be turned
+                // back into the quick out-of-service cadence.
+                outOfServiceLatch = false;
+                policy = waitsForAPerson
+                                  ? LoxoneCloseCode.ReconnectPolicy.DO_NOT_RECONNECT
+                                  : refusals >= LOGIN_REFUSALS_BEFORE_LONG_PAUSE
+                                    ? LoxoneCloseCode.ReconnectPolicy.LONG_PAUSE
+                                    : LoxoneCloseCode.ReconnectPolicy.NORMAL;
+            }
+            String reason;
+            if ( disabled )
+            {
+                reason = "The Miniserver refused the login: the user is disabled (Code=423). "
+                         + "Enable the user on the Miniserver, then connect again.";
+            }
+            else if ( needsCode )
+            {
+                reason = "The Miniserver refused the login: this user needs a login code (Multi-Factor "
+                         + "Authentication, Code=" + code + ") and loxmq cannot enter one. Give loxmq a user "
+                         + "without Multi-Factor Authentication — neither on the user nor through one of its "
+                         + "groups — then connect again.";
+            }
+            else if ( newPassword )
+            {
+                reason = "The Miniserver refused the login: this user has to set a new password first "
+                         + "(Code=401, " + PASSWORD_CHANGE_REQUIRED + "). Set a new password for it on the "
+                         + "Miniserver, put it in loxone.miniserver.security.credentials.password, then "
+                         + "restart loxmq.";
+            }
+            else
+            {
+                reason = "The Miniserver refused the login: wrong user name or password (Code=401, "
+                         + "refusal " + refusals + " in a row). Check loxone.miniserver.security.credentials.*";
+            }
+            endLost( this, Phase.HANDSHAKE, reason, new LoginRefusedException( reason, code ), policy, Teardown.CLOSE );
         }
+
+        // ---------- WebSocket callbacks ----------
 
         @Override
         public void onOpen()
         {
-            if ( isStale() )
+            if ( !advance( SessionState.AWAITING_KEY_EXCHANGE_REPLY ) )
             {
-                LOG.debug( "onOpen on stale listener — ignored" );
+                // Ended while the socket was opening (operator disconnect,
+                // deadline…): do not leave a connection open behind us.
+                LOG.debug( "WebSocket opened for an attempt that has already ended — dropped" );
+                webSocket.abort( this );
                 return;
             }
+            // Every message of this connection is held against the header
+            // sent just before it: the one a previous connection left behind
+            // says nothing about them.
+            messageGate.reset();
             try
             {
                 // Step 2: send the keyexchange command (cleartext, just contains
                 // the RSA-wrapped session key).
-                String cmd = config.miniserver().cmd().keyExchange() + crypto.wrappedSessionKey();
-                tracker.transition( SessionState.AWAITING_KEY_EXCHANGE_REPLY );
                 LOG.debug( "→ keyexchange" );
-                webSocket.sendText( cmd );
+                send( config.miniserver().cmd().keyExchange() + crypto.wrappedSessionKey() );
             }
             catch ( Exception e )
             {
-                failHandshake( "keyexchange send failed: " + e.getMessage(), e );
+                fail( "keyexchange send failed: " + LogText.reason( e ), e );
             }
         }
 
         @Override
         public void onText( String message )
         {
-            if ( isStale() )
+            if ( outcome != Outcome.OPEN )
             {
-                LOG.debugf( "onText on stale listener — ignored: %s", message );
+                // A session being closed on our side still waits for one
+                // frame: the answer to the cancellation of its token.
+                if ( !onCancelReply( message ) )
+                {
+                    LOG.debugf( "Text frame for a connection that has ended — ignored (%d chars)",
+                                ( Integer ) message.length() );
+                }
                 return;
             }
+
+            // Held against the header that announced it, BEFORE anything is
+            // done with it: one message per header, its size in bytes equal
+            // to the announced length (see MessageGate). A reply that fails
+            // ends the handshake — a new attempt is planned; on an
+            // established session it is dropped (counted and logged by the
+            // gate) and the session carries on.
+            MessageGate.Verdict verdict = messageGate.text( MessageGate.utf8Length( message ) );
+            if ( verdict.refused() )
+            {
+                if ( !established )
+                {
+                    fail( "Reply received at handshake step " + step + " does not match its header: " + verdict.problem()
+                          + " (loxone.miniserver.header-check=enforce)", null );
+                }
+                return;
+            }
+
+            // An ESTABLISHED session is never brought down by one text frame
+            // we cannot handle (not valid JSON, a downstream publisher that
+            // throws…): the frame is dropped, the session carries on. Only
+            // the handshake below is allowed to fail on a bad frame.
+            if ( established )
+            {
+                try
+                {
+                    onEstablishedText( message );
+                }
+                catch ( Exception e )
+                {
+                    LOG.warnf( e, "Text frame could not be processed on an established session — dropped (%d chars)",
+                               ( Integer ) message.length() );
+                }
+                return;
+            }
+
             try
             {
                 JsonNode root = jsonMapper.readTree( message );
-                switch ( tracker.state() )
+                switch ( step )
                 {
                     case AWAITING_KEY_EXCHANGE_REPLY -> onKeyExchangeReply( root );
                     case AWAITING_TOKEN_REPLY -> onTokenReply( root );
                     case AWAITING_STRUCTURE_VERSION_REPLY -> onStructureVersionReply( root );
                     case AWAITING_STRUCTURE_FILE -> onStructureFile( root, message );
                     case AWAITING_STATUS_UPDATE_REPLY -> onStatusUpdateReply( root );
-                    case AWAITING_TOKEN_REFRESH_REPLY -> onTokenRefreshReply( root );
-                    case RUNNING ->
-                        // Text frames in RUNNING state are responses to
-                        // encrypted commands the binding sent earlier
-                        // (MQTT-initiated commands). Forward
-                        // them to subscribers via CDI; CommandResponsePublisher
-                        // republishes on the configured command_response topic.
-                            commandResponseEvent.fire( new MiniserverCommandResponseEvent( message ) );
-                    default -> LOG.warnf( "Unexpected text frame in state %s — ignored: %s",
-                                          tracker.state(), message );
+                    default -> LOG.warnf( "Unexpected text frame at handshake step %s — ignored (%d chars)",
+                                          step, ( Integer ) message.length() );
                 }
             }
             catch ( JsonProcessingException e )
             {
-                failHandshake( "Could not parse miniserver text frame: " + e.getOriginalMessage(), e );
+                fail( "Could not parse miniserver text frame: " + e.getOriginalMessage(), e );
             }
             catch ( Exception e )
             {
-                failHandshake( "Unexpected error processing miniserver frame: " + e.getMessage(), e );
+                fail( "Unexpected error processing miniserver frame: " + LogText.reason( e ), e );
+            }
+        }
+
+        /**
+         * Is this frame the answer awaited by {@link #cancelTokenOf}? If so,
+         * hands its code over. Never throws: it runs for a connection that is
+         * already stopped.
+         */
+        private boolean onCancelReply( String message )
+        {
+            CompletableFuture< CancelEnd > awaited = cancelReply;
+            if ( awaited == null )
+            {
+                return false;
+            }
+            try
+            {
+                JsonNode root = jsonMapper.readTree( message );
+                if ( startsWithCommand( plainControl( root ), config.miniserver().cmd().killToken() ) )
+                {
+                    awaited.complete( CancelEnd.replied( codeOf( root ) ) );
+                    return true;
+                }
+            }
+            catch ( Exception notTheAnswer )
+            {
+                // Not JSON, or a control that cannot be read: not what is awaited.
+            }
+            return false;
+        }
+
+        /** This connection is over: whoever waits for the Miniserver's
+         *  reaction to the cancellation of its token is told how it ended. */
+        private void endCancelWait( CancelEnd how )
+        {
+            CompletableFuture< CancelEnd > awaited = cancelReply;
+            if ( awaited != null )
+            {
+                awaited.complete( how );
             }
         }
 
         @Override
         public void onBinary( byte[] data )
         {
-            if ( isStale() )
+            if ( outcome != Outcome.OPEN )
             {
                 return;       // no log: binary frames can be high-volume once RUNNING.
             }
@@ -525,21 +1302,67 @@ public class SessionOrchestrator
             // and dropped (the Miniserver shouldn't send any, but a stray
             // header during a slow handshake shouldn't crash us either).
             //
-            // The decoder is stateful and processes header / payload as a
-            // two-call sequence: a header frame (8 bytes starting with 0x03)
-            // primes its currentHeader; the next frame is then interpreted
-            // as the payload for that header. Calling decode() here from
-            // the WS reader thread keeps that ordering trivially correct —
-            // a single thread, one frame at a time. The decoder itself uses
-            // Event.fireAsync() so subscribers don't block this thread.
-            if ( tracker.state() == SessionState.RUNNING )
+            // Header / payload is a two-call sequence: a header frame (8
+            // bytes starting with 0x03) is kept by the MessageGate; the next
+            // frame is then interpreted as the payload for that header.
+            // Calling decode() here from the WS reader thread keeps that
+            // ordering trivially correct — a single thread, one frame at a
+            // time. The decoder itself uses Event.fireAsync() so subscribers
+            // don't block this thread.
+            if ( established )
             {
-                binaryDecoder.decode( ByteBuffer.wrap( data ) );
+                // decode() never throws by contract; the catch is a last line
+                // of defence so that no frame can ever reach the transport
+                // error path (which would close and rebuild the session).
+                try
+                {
+                    binaryDecoder.decode( ByteBuffer.wrap( data ) );
+                }
+                catch ( RuntimeException e )
+                {
+                    LOG.warnf( e, "Binary frame could not be processed (%d bytes) — dropped",
+                               ( Integer ) data.length );
+                }
+            }
+            else if ( MessageGate.isHeader( data ) )
+            {
+                // The header of the reply that comes next (every reply of the
+                // handshake has one): kept, so that the reply can be held
+                // against it.
+                messageGate.header( data );
+                if ( LOG.isTraceEnabled() )
+                {
+                    LOG.tracef( "Header received at handshake step %s: %s", step, BinaryStatesDecoder.describeFrame( data ) );
+                }
             }
             else
             {
-                LOG.tracef( "Binary frame received in state %s — ignored (handshake not complete)",
-                            tracker.state() );
+                if ( LOG.isTraceEnabled() )
+                {
+                    LOG.tracef( "Binary frame received at handshake step %s — ignored (handshake not complete): %s",
+                                step, BinaryStatesDecoder.describeFrame( data ) );
+                }
+            }
+        }
+
+        @Override
+        public void onMessageDropped( String kind, long received, long allowed, boolean overAnnouncedLength )
+        {
+            if ( outcome != Outcome.OPEN )
+            {
+                return;
+            }
+            String what = overAnnouncedLength
+                          ? "a " + kind + " message grew past the " + allowed + " bytes its header announced"
+                          : "a " + kind + " message grew past " + allowed
+                            + " bytes (loxone.miniserver.connection.ws.max-message-bytes)";
+            messageGate.dropped( overAnnouncedLength, what );
+            binaryDecoder.messageDropped( "Message dropped while it was being received: " + what );
+            if ( !established )
+            {
+                // The reply this step waits for will not come: no point in
+                // waiting for the deadline.
+                fail( "A message of the handshake was dropped: " + what, null );
             }
         }
 
@@ -549,358 +1372,354 @@ public class SessionOrchestrator
             // Map the WS close code to its Loxone-specific meaning + reconnect policy.
             LoxoneCloseCode lcc = LoxoneCloseCode.from( statusCode );
 
-            // Escalate to ERROR when the close is NOT operator-initiated.
-            // Stale listener echoes and clean operator disconnects stay
-            // INFO so error.log isn't polluted by routine shutdown /
-            // reconnect noise.
-            // CLOSED state = operator called disconnect() before us ;
-            // STALE = a previous listener firing after a fresh
-            // connection took over → both are routine, neither is
-            // an alarm signal.
-            boolean stale             = isStale();
-            boolean operatorInitiated = tracker.state() == SessionState.CLOSED;
-            String  staleSuffix       = stale ? " (stale listener — ignored)" : "";
-
-            // Always log (even stale) — close is rare enough to warrant a line.
-            if ( stale || operatorInitiated )
+            // ERROR only when this close is the first news of the loss. The
+            // Close frame that follows our own teardown, an operator
+            // disconnect or a replaced connection are routine: INFO, so
+            // error.log is not polluted by them.
+            Outcome before = outcome;
+            endCancelWait( CancelEnd.closed( statusCode ) );
+            if ( before == Outcome.OPEN )
             {
-                LOG.infof( "WS closed: code=%d reason=%s lcc=%s policy=%s%s",
-                           ( Integer ) statusCode, reason, lcc, lcc.policy(),
-                           staleSuffix );
+                LOG.errorf( "WS closed: code=%d reason=%s lcc=%s policy=%s",
+                            ( Integer ) statusCode, reason, lcc, lcc.policy() );
             }
             else
             {
-                LOG.errorf( "WS closed: code=%d reason=%s lcc=%s policy=%s%s",
-                            ( Integer ) statusCode, reason, lcc, lcc.policy(),
-                            staleSuffix );
-            }
-            if ( stale )
-            {
-                return;
+                LOG.infof( "WS closed: code=%d reason=%s lcc=%s policy=%s (%s)",
+                           ( Integer ) statusCode, reason, lcc, lcc.policy(),
+                           before == Outcome.STOPPED ? "connection stopped on our side"
+                                                     : "follows a failure already handled" );
             }
 
-            if ( !myInFlight.isDone() )
+            // Established session ⇒ DISCONNECTED, with why it ended: what
+            // the closure says (the silence that was measured, for a 1006
+            // of the watch on the line), or what its code means. Handshake
+            // in progress ⇒ FAILED. Either way the reconnection is planned
+            // with the policy of the close code.
+            String why = established
+                         ? ( reason == null || reason.isBlank() ? lcc.message() : LogText.oneLine( reason ) )
+                           + " (close code " + statusCode + ")"
+                         : "WS closed during handshake (code=" + statusCode
+                           + " reason=" + reason + " — " + lcc.message() + ")";
+            boolean handled = endLost( this, Phase.ANY, why, null, lcc.policy(), Teardown.NONE );
+            if ( !handled )
             {
-                // Handshake failure path: fail the in-flight future, transition
-                // to FAILED. Reconnect policy is applied below.
-                failHandshake( "WS closed during handshake (code=" + statusCode
-                               + " reason=" + reason + " — " + lcc.message() + ")", null );
-            }
-            else if ( tracker.state() == SessionState.RUNNING )
-            {
-                // Established session torn down — operator-clean disconnect,
-                // miniserver-driven (4xxx) or network glitch (RFC standard).
-                tracker.transition( SessionState.DISCONNECTED );
-            }
-
-            // Cancel any pending token refresh — the session is gone, no
-            // point keeping a 24h timer alive while we wait for reconnect.
-            // The next successful handshake will reschedule from RUNNING.
-            tokenRefreshScheduler.cancel();
-
-            // Schedule reconnect IF this wasn't an operator-clean disconnect AND
-            // the policy allows it. The scheduler itself logs the chosen delay.
-            if ( !operatorInitiated )
-            {
-                reconnectScheduler.scheduleReconnect( SessionOrchestrator.this::doReconnect,
-                                                      effectivePolicy( lcc.policy() ) );
+                refinePlan( this, statusCode, lcc );
             }
         }
 
         @Override
         public void onError( Throwable error )
         {
-            if ( isStale() )
+            if ( outcome != Outcome.OPEN )
             {
-                LOG.debugf( "onError on stale listener — ignored: %s", error.getMessage() );
+                LOG.debugf( "WS error for a connection that has ended — ignored: %s", LogText.reason( error ) );
+                endCancelWait( CancelEnd.LOST );
                 return;
             }
-
-            // Capture state BEFORE the transitions below.
-            boolean operatorInitiated = tracker.state() == SessionState.CLOSED;
-            boolean established       = tracker.state() == SessionState.RUNNING;
-
             if ( established )
             {
                 // Transport error on a LIVE session — typically a TCP reset /
                 // broken pipe when the Miniserver reboots or the network
                 // drops. The JDK WebSocket delivers these as onError, never a
-                // clean onClose frame, so (unlike the onClose path) THIS path
-                // must drive the reconnect itself — otherwise the binding
-                // stays offline until a manual reconnect.
-                LOG.errorf( error, "WS transport error on RUNNING session: %s", error.getMessage() );
-                webSocket.close( "ws transport error" );
-                tracker.transition( SessionState.DISCONNECTED );
+                // clean onClose frame, so THIS path must drive the reconnect
+                // itself — otherwise the binding stays offline until a manual
+                // reconnect.
+                LOG.errorf( error, "WS transport error on RUNNING session: %s", LogText.reason( error ) );
+            }
+            // The transport is broken: drop the socket, no closing handshake.
+            endLost( this, Phase.ANY, "WS error: " + LogText.reason( error ), error,
+                     LoxoneCloseCode.ReconnectPolicy.NORMAL, Teardown.ABORT );
+        }
+
+        // ---------- handshake step handlers ----------
+
+        private void onKeyExchangeReply( JsonNode root )
+        {
+            if ( !checkOk( root ) )
+            {
+                fail( "keyexchange rejected by miniserver: " + describe( root ), null );
+                return;
+            }
+            LOG.debug( "← keyexchange OK" );
+
+            // Step 3: fetch hash key + salt over HTTP. The URL path takes the
+            // DECODED username — same as the getjwt step below. Passing the
+            // Base64-encoded form is technically accepted by
+            // the miniserver (it returns 200) but with a "neutral" salt that
+            // makes every subsequent hash check fail at getjwt with a 401.
+            KeyAndSalt keyAndSalt;
+            try
+            {
+                String userForUrl = decodeBase64( config.miniserver().security().credentials().user() );
+                String body       = http.fetchKeyAndSalt( userForUrl );
+                keyAndSalt = parser.parseKeyAndSalt( body );
+            }
+            catch ( Exception e )
+            {
+                fail( "getkey2 failed: " + LogText.reason( e ), e );
+                return;
+            }
+
+            // Step 4: build the encrypted getjwt command.
+            //
+            // Both the user-hash AND the URL path use the DECODED user — the config
+            // value is Base64-encoded for storage hygiene, but the miniserver
+            // expects the plaintext username in the path. Sending the encoded form
+            // is what triggered the 401 we observed in real-world testing
+            // ("YWRtaW4=" instead of "admin").
+            try
+            {
+                String user     = decodeBase64( config.miniserver().security().credentials().user() );
+                String password = decodeBase64( config.miniserver().security().credentials().password() );
+                String hash     = crypto.createUserHash( user, password, keyAndSalt );
+                String plain = config.miniserver().cmd().requestToken()
+                               + hash + "/"
+                               + user + "/"
+                               + config.miniserver().app().permission() + "/"
+                               + config.miniserver().app().id() + "/"
+                               + config.miniserver().app().info();
+                String encrypted = crypto.encryptCommand( plain );
+                if ( !advance( SessionState.AWAITING_TOKEN_REPLY ) )
+                {
+                    return;
+                }
+                LOG.debug( "→ encrypted getjwt" );
+                send( encrypted );
+            }
+            catch ( Exception e )
+            {
+                fail( "getjwt build/send failed: " + LogText.reason( e ), e );
+            }
+        }
+
+        private void onTokenReply( JsonNode root )
+        {
+            if ( !checkOk( root ) )
+            {
+                String code = codeOf( root );
+                if ( "401".equals( code ) || "423".equals( code ) || isLoginCodeAnswer( code ) )
+                {
+                    loginRefused( code, reasonOf( root ) );
+                    return;
+                }
+                fail( "getjwt rejected by miniserver: " + describe( root ), null );
+                return;
+            }
+            try
+            {
+                JsonNode   valueNode = root.path( "LL" ).path( "value" );
+                TokenValue tv        = jsonMapper.treeToValue( valueNode, TokenValue.class );
+                if ( tv.token() == null || tv.key() == null || tv.validUntil() == null )
+                {
+                    fail( "getjwt reply missing required field (token/key/validUntil)", null );
+                    return;
+                }
+                MiniserverToken acquired = new MiniserverToken(
+                        tv.token(),
+                        tv.key(),
+                        tv.validUntil(),
+                        tv.tokenRights() != null ? tv.tokenRights() : 0,
+                        Boolean.TRUE.equals( tv.unsecurePass() ) );
+
+                // Probe the LoxAPP3 version BEFORE downloading the
+                // (potentially MB-sized) structure file. Plain WS send — these
+                // post-token commands are protocol bookkeeping, not sensitive.
+                if ( !advance( SessionState.AWAITING_STRUCTURE_VERSION_REPLY, () -> tracker.setToken( acquired ) ) )
+                {
+                    return;
+                }
+                token = acquired;
+                LOG.infof( "Token acquired (expires %s, rights=%d, unsecurePass=%s)",
+                           acquired.expiresAt(), ( Integer ) acquired.tokenRights(),
+                           ( Object ) acquired.unsecurePass() );
+                LOG.debug( "→ LoxAPPversion3 (probe cache)" );
+                send( config.miniserver().cmd().requestStructureFileVersion() );
+            }
+            catch ( Exception e )
+            {
+                fail( "getjwt reply parse failed: " + LogText.reason( e ), e );
+            }
+        }
+
+        /**
+         * Handles the {@code jdev/sps/LoxAPPversion3} reply: a JSON envelope
+         * whose {@code LL.value} is the {@code lastModified} timestamp string.
+         * Compares against the on-disk cache and either reuses the cached
+         * structure file (cache hit) or kicks off a full
+         * {@code data/LoxAPP3.json} download (cache miss).
+         *
+         * <p>Reference: V17.0 §Structure-File: LoxAPP3.json — Download and
+         * caching, p.22-23.
+         */
+        private void onStructureVersionReply( JsonNode root )
+        {
+            if ( !checkOk( root ) )
+            {
+                // Per spec, a non-200 here is unusual but recoverable — fall
+                // through to a full structure-file download.
+                LOG.warnf( "LoxAPPversion3 non-200 reply (%s) — falling back to full download",
+                           describe( root ) );
+                requestFullStructureFile();
+                return;
+            }
+
+            String remoteLastModified = root.path( "LL" ).path( "value" ).asText( "" );
+            if ( remoteLastModified.isEmpty() )
+            {
+                LOG.warn( "LoxAPPversion3 reply has no LL.value — falling back to full structure-file download" );
+                requestFullStructureFile();
+                return;
+            }
+
+            if ( loxApp3Cache.isHit( remoteLastModified ) )
+            {
+                Optional< String > cached = loxApp3Cache.load();
+                if ( cached.isPresent() )
+                {
+                    LOG.infof( "LoxAPP3 cache HIT (lastModified=%s, %d chars) — skipping download",
+                               remoteLastModified, ( Integer ) cached.get().length() );
+                    pendingLoxApp3 = cached.get();
+                    if ( !advance( SessionState.AWAITING_STATUS_UPDATE_REPLY ) )
+                    {
+                        return;
+                    }
+                    LOG.debug( "→ enablebinstatusupdate (cache-hit path)" );
+                    send( config.miniserver().cmd().requestStatusUpdate() );
+                    return;
+                }
+                // Cache reported hit but file disappeared between calls — recoverable.
+                LOG.warn( "LoxApp3 cache reported hit but on-disk read failed; falling back to full download" );
             }
             else
             {
-                // Error during the handshake → fail the in-flight attempt.
-                failHandshake( "WS error: " + error.getMessage(), error );
+                LOG.infof( "LoxAPP3 cache MISS (remote lastModified=%s) — downloading", remoteLastModified );
             }
+            requestFullStructureFile();
+        }
 
-            // Session is gone — drop the token-refresh timer; the next
-            // successful handshake reschedules it from RUNNING.
-            tokenRefreshScheduler.cancel();
-
-            // Reconnect unless the operator asked us to stay down. No close
-            // frame was received → no LoxoneCloseCode → NORMAL exponential
-            // backoff by default (same rationale as the connect()-failure path
-            // in failNow()). effectivePolicy() upgrades this to the fixed OOS
-            // cadence when a Miniserver OUT_OF_SERVICE is pending — the reboot
-            // retries fail here (connection refused), not via a 4009 close.
-            if ( !operatorInitiated )
+        private void requestFullStructureFile()
+        {
+            if ( !advance( SessionState.AWAITING_STRUCTURE_FILE ) )
             {
-                reconnectScheduler.scheduleReconnect(
-                        SessionOrchestrator.this::doReconnect,
-                        effectivePolicy( LoxoneCloseCode.ReconnectPolicy.NORMAL ) );
-            }
-        }
-    }
-
-    // ---------- handshake step handlers ----------
-
-    private void onKeyExchangeReply( JsonNode root )
-    {
-        if ( !checkOk( root ) )
-        {
-            failHandshake( "keyexchange rejected by miniserver: " + describe( root ), null );
-            return;
-        }
-        LOG.debug( "← keyexchange OK" );
-
-        // Step 3: fetch hash key + salt over HTTP. The URL path takes the
-        // DECODED username — same as the getjwt step below. Passing the
-        // Base64-encoded form is technically accepted by
-        // the miniserver (it returns 200) but with a "neutral" salt that
-        // makes every subsequent hash check fail at getjwt with a 401.
-        KeyAndSalt keyAndSalt;
-        try
-        {
-            String userForUrl = decodeBase64( config.miniserver().security().credentials().user() );
-            String body       = http.fetchKeyAndSalt( userForUrl );
-            keyAndSalt = parser.parseKeyAndSalt( body );
-        }
-        catch ( Exception e )
-        {
-            failHandshake( "getkey2 failed: " + e.getMessage(), e );
-            return;
-        }
-
-        // Step 4: build the encrypted getjwt command.
-        //
-        // Both the user-hash AND the URL path use the DECODED user — the config
-        // value is Base64-encoded for storage hygiene, but the miniserver
-        // expects the plaintext username in the path. Sending the encoded form
-        // is what triggered the 401 we observed in real-world testing
-        // ("YWRtaW4=" instead of "admin").
-        try
-        {
-            String user     = decodeBase64( config.miniserver().security().credentials().user() );
-            String password = decodeBase64( config.miniserver().security().credentials().password() );
-            String hash     = crypto.createUserHash( user, password, keyAndSalt );
-            String plain = config.miniserver().cmd().requestToken()
-                           + hash + "/"
-                           + user + "/"
-                           + config.miniserver().app().permission() + "/"
-                           + config.miniserver().app().id() + "/"
-                           + config.miniserver().app().info();
-            String encrypted = crypto.encryptCommand( plain );
-            tracker.transition( SessionState.AWAITING_TOKEN_REPLY );
-            LOG.debug( "→ encrypted getjwt" );
-            webSocket.sendText( encrypted );
-        }
-        catch ( Exception e )
-        {
-            failHandshake( "getjwt build/send failed: " + e.getMessage(), e );
-        }
-    }
-
-    private void onTokenReply( JsonNode root )
-    {
-        if ( !checkOk( root ) )
-        {
-            failHandshake( "getjwt rejected by miniserver: " + describe( root ), null );
-            return;
-        }
-        try
-        {
-            JsonNode   valueNode = root.path( "LL" ).path( "value" );
-            TokenValue tv        = jsonMapper.treeToValue( valueNode, TokenValue.class );
-            if ( tv.token() == null || tv.key() == null || tv.validUntil() == null )
-            {
-                failHandshake( "getjwt reply missing required field (token/key/validUntil)", null );
                 return;
             }
-            MiniserverToken token = new MiniserverToken(
-                    tv.token(),
-                    tv.key(),
-                    tv.validUntil(),
-                    tv.tokenRights() != null ? tv.tokenRights() : 0,
-                    Boolean.TRUE.equals( tv.unsecurePass() ) );
-            tracker.setToken( token );
-            LOG.infof( "Token acquired (expires %s, rights=%d, unsecurePass=%s)",
-                       token.expiresAt(), ( Integer ) token.tokenRights(),
-                       ( Object ) token.unsecurePass() );
-
-            // Probe the LoxAPP3 version BEFORE downloading the
-            // (potentially MB-sized) structure file. Plain WS send — these
-            // post-token commands are protocol bookkeeping, not sensitive.
-            tracker.transition( SessionState.AWAITING_STRUCTURE_VERSION_REPLY );
-            LOG.debug( "→ LoxAPPversion3 (probe cache)" );
-            webSocket.sendText( config.miniserver().cmd().requestStructureFileVersion() );
-        }
-        catch ( Exception e )
-        {
-            failHandshake( "getjwt reply parse failed: " + e.getMessage(), e );
-        }
-    }
-
-    // ==========================================================================
-    //  Post-token handshake steps
-    // ==========================================================================
-
-    /**
-     * Handles the {@code jdev/sps/LoxAPPversion3} reply: a JSON envelope
-     * whose {@code LL.value} is the {@code lastModified} timestamp string.
-     * Compares against the on-disk cache and either reuses the cached
-     * structure file (cache hit) or kicks off a full
-     * {@code data/LoxAPP3.json} download (cache miss).
-     *
-     * <p>Reference: V17.0 §Structure-File: LoxAPP3.json — Download and
-     * caching, p.22-23.
-     */
-    private void onStructureVersionReply( JsonNode root )
-    {
-        if ( !checkOk( root ) )
-        {
-            // Per spec, a non-200 here is unusual but recoverable — fall
-            // through to a full structure-file download.
-            LOG.warnf( "LoxAPPversion3 non-200 reply (%s) — falling back to full download",
-                       describe( root ) );
-            requestFullStructureFile();
-            return;
+            LOG.debug( "→ data/LoxAPP3.json" );
+            send( config.miniserver().cmd().requestStructureFile() );
         }
 
-        String remoteLastModified = root.path( "LL" ).path( "value" ).asText( "" );
-        if ( remoteLastModified.isEmpty() )
+        /**
+         * Handles the {@code data/LoxAPP3.json} reply: the full structure file
+         * as a JSON object with a top-level {@code lastModified} field. Stores
+         * it in cache (if {@code lastModified} present) and triggers the
+         * status-update subscription.
+         */
+        private void onStructureFile( JsonNode root, String rawMessage )
         {
-            LOG.warn( "LoxAPPversion3 reply has no LL.value — falling back to full structure-file download" );
-            requestFullStructureFile();
-            return;
-        }
+            // The structure file is the FULL JSON payload — we don't unpack it
+            // here — downstream consumers read it via the LoxApp3 event. Store the raw
+            // text so the cache keeps byte-for-byte fidelity.
+            pendingLoxApp3 = rawMessage;
 
-        if ( loxApp3Cache.isHit( remoteLastModified ) )
-        {
-            Optional< String > cached = loxApp3Cache.load();
-            if ( cached.isPresent() )
+            String lastModified = root.path( "lastModified" ).asText( "" );
+            if ( lastModified.isEmpty() )
             {
-                LOG.infof( "LoxAPP3 cache HIT (lastModified=%s, %d chars) — skipping download",
-                           remoteLastModified, ( Integer ) cached.get().length() );
-                pendingLoxApp3 = cached.get();
-                tracker.transition( SessionState.AWAITING_STATUS_UPDATE_REPLY );
-                LOG.debug( "→ enablebinstatusupdate (cache-hit path)" );
-                webSocket.sendText( config.miniserver().cmd().requestStatusUpdate() );
+                LOG.warn( "Structure file has no top-level 'lastModified' field — not caching (next reconnect will re-download)" );
+            }
+            else
+            {
+                loxApp3Cache.store( rawMessage, lastModified );
+            }
+
+            if ( !advance( SessionState.AWAITING_STATUS_UPDATE_REPLY ) )
+            {
                 return;
             }
-            // Cache reported hit but file disappeared between calls — recoverable.
-            LOG.warn( "LoxApp3 cache reported hit but on-disk read failed; falling back to full download" );
+            LOG.debug( "→ enablebinstatusupdate (download path)" );
+            send( config.miniserver().cmd().requestStatusUpdate() );
         }
-        else
+
+        /**
+         * Handles the {@code jdev/sps/enablebinstatusupdate} reply — the final
+         * handshake ack. Transitions to {@link SessionState#RUNNING} and
+         * completes the handshake future.
+         *
+         * <p>After this point the miniserver pushes binary state-update frames;
+         * the binary-states decoder consumes them and emits the decoded state
+         * events.
+         */
+        private void onStatusUpdateReply( JsonNode root )
         {
-            LOG.infof( "LoxAPP3 cache MISS (remote lastModified=%s) — downloading", remoteLastModified );
+            if ( !checkOk( root ) )
+            {
+                fail( "enablebinstatusupdate rejected: " + describe( root ), null );
+                return;
+            }
+            if ( token == null )
+            {
+                fail( "enablebinstatusupdate acknowledged but no token was acquired", null );
+                return;
+            }
+
+            synchronized ( lifecycleLock )
+            {
+                if ( outcome != Outcome.OPEN )
+                {
+                    return;     // ended meanwhile (deadline, operator disconnect)
+                }
+                established = true;
+                step        = SessionState.RUNNING;
+                cancelDeadline( this );
+                tracker.transition( SessionState.RUNNING );
+
+                // Session is back — clear any pending OUT_OF_SERVICE latch so the
+                // next unrelated disconnect uses the normal policy again.
+                outOfServiceLatch = false;
+                loginRefusals     = 0;
+                // A refresh that was in flight on the previous connection is void.
+                refreshPending = false;
+
+                // Reset the reconnect backoff — next disconnect starts fresh from
+                // initialDelay rather than the cumulative ladder from whatever
+                // failures preceded this success.
+                reconnectScheduler.notifySuccess();
+
+                // Schedule the first JWT refresh. The token validUntil
+                // is ~3 months out; we refresh every `period` (default 24h) to keep
+                // a wide safety margin. If the refresh fails the binding stays
+                // RUNNING with the old token; reconnect at expiry would still
+                // recover the session.
+                tokenRefreshScheduler.scheduleNext( SessionOrchestrator.this::refreshToken );
+            }
+
+            // From now on the transport watches the line. A Miniserver that
+            // vanishes (power cut, cable) sends neither a Close frame nor an
+            // error — only its silence tells. The transport then ends the
+            // connection itself and reports it through onClose() with code
+            // 1006: the loss is handled there, like any other closure.
+            webSocket.watchSilence( this );
+
+            LOG.infof( "Miniserver session ESTABLISHED (LoxAPP3 size=%d chars)",
+                       ( Integer ) ( pendingLoxApp3 == null ? 0 : pendingLoxApp3.length() ) );
+            // Drop the in-memory copy — downstream publishers reload the
+            // structure file from the on-disk cache when needed. Holding onto
+            // an MB-sized string for the lifetime of the session is wasteful.
+            pendingLoxApp3 = null;
+
+            // Signal RUNNING to downstream publishers (AppInfo +
+            // LoxApp3 retained publishes). Async fire — the publishers may
+            // take ~hundreds of ms to serialise + send a ~258 KB LoxAPP3
+            // payload, we don't block the WS reader thread on that.
+            // Fired ONLY here: this is the single place where a session
+            // becomes RUNNING (a token refresh does not leave that state),
+            // so the event always means "a fresh connection".
+            establishedNotification = miniserverConnectedEvent.fireAsync(
+                    new MiniserverConnectedEvent( java.time.Instant.now(),
+                                                  miniserverState.identity() ) );
+
+            // Complete the handshake future with the token.
+            future.complete( token );
         }
-        requestFullStructureFile();
-    }
-
-    private void requestFullStructureFile()
-    {
-        tracker.transition( SessionState.AWAITING_STRUCTURE_FILE );
-        LOG.debug( "→ data/LoxAPP3.json" );
-        webSocket.sendText( config.miniserver().cmd().requestStructureFile() );
-    }
-
-    /**
-     * Handles the {@code data/LoxAPP3.json} reply: the full structure file
-     * as a JSON object with a top-level {@code lastModified} field. Stores
-     * it in cache (if {@code lastModified} present) and triggers the
-     * status-update subscription.
-     */
-    private void onStructureFile( JsonNode root, String rawMessage )
-    {
-        // The structure file is the FULL JSON payload — we don't unpack it
-        // here — downstream consumers read it via the LoxApp3 event. Store the raw
-        // text so the cache keeps byte-for-byte fidelity.
-        pendingLoxApp3 = rawMessage;
-
-        String lastModified = root.path( "lastModified" ).asText( "" );
-        if ( lastModified.isEmpty() )
-        {
-            LOG.warn( "Structure file has no top-level 'lastModified' field — not caching (next reconnect will re-download)" );
-        }
-        else
-        {
-            loxApp3Cache.store( rawMessage, lastModified );
-        }
-
-        tracker.transition( SessionState.AWAITING_STATUS_UPDATE_REPLY );
-        LOG.debug( "→ enablebinstatusupdate (download path)" );
-        webSocket.sendText( config.miniserver().cmd().requestStatusUpdate() );
-    }
-
-    /**
-     * Handles the {@code jdev/sps/enablebinstatusupdate} reply — the final
-     * handshake ack. Transitions to {@link SessionState#RUNNING} and
-     * completes the in-flight handshake future.
-     *
-     * <p>After this point the miniserver pushes binary state-update frames;
-     * the binary-states decoder consumes them and emits the decoded state
-     * events.
-     */
-    private void onStatusUpdateReply( JsonNode root )
-    {
-        if ( !checkOk( root ) )
-        {
-            failHandshake( "enablebinstatusupdate rejected: " + describe( root ), null );
-            return;
-        }
-        tracker.transition( SessionState.RUNNING );
-        LOG.infof( "Miniserver session ESTABLISHED (LoxAPP3 size=%d chars)",
-                   ( Integer ) ( pendingLoxApp3 == null ? 0 : pendingLoxApp3.length() ) );
-        // Drop the in-memory copy — downstream publishers reload the
-        // structure file from the on-disk cache when needed. Holding onto
-        // an MB-sized string for the lifetime of the session is wasteful.
-        pendingLoxApp3 = null;
-
-        // Signal RUNNING to downstream publishers (AppInfo +
-        // LoxApp3 retained publishes). Async fire — the publishers may
-        // take ~hundreds of ms to serialise + send a ~258 KB LoxAPP3
-        // payload, we don't block the WS reader thread on that.
-        // Fired ONLY here (initial RUNNING) — the two other
-        // transitions to RUNNING in this class (token refresh return
-        // paths) keep the session up but aren't a fresh "connect" and
-        // mustn't trigger republishes.
-        miniserverConnectedEvent.fireAsync(
-                new MiniserverConnectedEvent( java.time.Instant.now(),
-                                              miniserverState.identity() ) );
-
-        // Session is back — clear any pending OUT_OF_SERVICE latch so the
-        // next unrelated disconnect uses the normal policy again.
-        outOfServiceLatch = false;
-
-        // Reset the reconnect backoff — next disconnect starts fresh from
-        // initialDelay rather than the cumulative ladder from whatever
-        // failures preceded this success.
-        reconnectScheduler.notifySuccess();
-
-        // Schedule the first JWT refresh. The token validUntil
-        // is ~3 months out; we refresh every `period` (default 24h) to keep
-        // a wide safety margin. If the refresh fails the binding stays
-        // RUNNING with the old token; reconnect at expiry would still
-        // recover the session.
-        tracker.token().ifPresent( token -> tokenRefreshScheduler.scheduleNext( this::refreshToken ) );
-
-        // Complete the handshake future with the (already-stored) token.
-        tracker.token().ifPresent( token -> inFlight.complete( token ) );
     }
 
     // ==========================================================================
@@ -918,9 +1737,14 @@ public class SessionOrchestrator
      * {@code jdev/sys/getkey/{user}} (different endpoint from the {@code getkey2}
      * used at handshake time — simpler response shape).
      *
-     * <p>If anything fails before the WS send (network blip on getkey,
-     * crypto error, etc.) we stay RUNNING with the existing token and let
-     * the scheduler retry at the next period. The session is not impacted.
+     * <p>The session stays {@link SessionState#RUNNING} during the whole
+     * exchange — state updates, commands and keepalive answers are not
+     * interrupted. The reply is picked out of the incoming text frames by its
+     * content ({@link #isTokenRefreshReply}); it is never forwarded to MQTT.
+     *
+     * <p>If anything fails (network blip on getkey, crypto error, send
+     * error, a reply that never comes) we keep the existing token and the
+     * scheduler retries at the next period. The session is not impacted.
      *
      * <p>Public so the operator can trigger a manual refresh from the
      * dashboard / REST endpoint (POST /api/v1/token/refresh). The
@@ -932,6 +1756,7 @@ public class SessionOrchestrator
      */
     public void refreshToken()
     {
+        Attempt session = current;
         if ( tracker.state() != SessionState.RUNNING )
         {
             LOG.debugf( "Skip refresh: state is %s (not RUNNING)", tracker.state() );
@@ -959,40 +1784,54 @@ public class SessionOrchestrator
             String plain     = config.miniserver().cmd().refreshToken() + "/" + tokenHash + "/" + userDecoded;
             String encrypted = crypto.encryptCommand( plain );
 
-            // 4. Send over WS.
-            tracker.transition( SessionState.AWAITING_TOKEN_REFRESH_REPLY );
+            // 4. Send over WS. The session STAYS in RUNNING: state updates,
+            //    commands and keepalive answers keep flowing while the reply
+            //    is on its way. The reply is recognised by its content (see
+            //    isTokenRefreshReply), not by a dedicated session state.
+            //    Mark "pending" BEFORE the send so that a reply arriving
+            //    immediately is already expected.
+            refreshSentAtNanos = System.nanoTime();
+            refreshPending     = true;
             LOG.debug( "→ encrypted refreshjwt" );
             webSocket.sendText( encrypted );
         }
         catch ( Exception e )
         {
-            LOG.warnf( "Token refresh failed (will retry at next period): %s", e.getMessage() );
-            // Make sure we don't get stuck in AWAITING_TOKEN_REFRESH_REPLY if
-            // the failure happened after transitioning. Most failures are
-            // before the send (getkey, encrypt) — defensive transition back.
-            if ( tracker.state() == SessionState.AWAITING_TOKEN_REFRESH_REPLY )
+            refreshPending = false;
+            LOG.warnf( "Token refresh failed (will retry at next period): %s", LogText.reason( e ) );
+        }
+
+        // Re-arm the periodic refresh HERE, whatever happened above. It must
+        // not depend on the reply arriving: a lost reply would otherwise end
+        // the refresh cycle for good. Only while this very session is still
+        // up, though: if it was lost or stopped meanwhile its timers were
+        // cancelled on purpose, and the next successful handshake schedules a
+        // fresh cycle.
+        synchronized ( lifecycleLock )
+        {
+            if ( session != null && session == current && session.outcome == Outcome.OPEN )
             {
-                tracker.transition( SessionState.RUNNING );
+                tokenRefreshScheduler.scheduleNext( this::refreshToken );
             }
-            // Reschedule next refresh anyway — the scheduler doesn't auto-
-            // re-arm without our notifySuccess equivalent.
-            tokenRefreshScheduler.scheduleNext( this::refreshToken );
         }
     }
 
     /**
-     * Handle the {@code jdev/sys/refreshjwt} reply. On success: update
-     * the token in the tracker (new validUntil, possibly new token string +
-     * key) and transition back to RUNNING. On failure: stay RUNNING with
-     * the old token — the session continues, the next reconnect at expiry
-     * will recover with a fresh getjwt.
+     * Handle the {@code jdev/sys/refreshjwt} reply. On success: update the
+     * token in the tracker (new {@code validUntil}, new token string — spec
+     * §"Refreshing tokens": "the response will contain an updated
+     * {validUntil}-value, an updated {unsecurePass}-flag and a new {token}
+     * attribute"). On failure: keep the old token — the session continues and
+     * the next periodic refresh, or the next reconnect, sorts it out.
+     *
+     * <p>The session state is not touched: it stayed RUNNING all along.
      */
     private void onTokenRefreshReply( JsonNode root )
     {
-        boolean ok = checkOk( root );
+        refreshPending = false;
         try
         {
-            if ( ok )
+            if ( checkOk( root ) )
             {
                 JsonNode   valueNode = root.path( "LL" ).path( "value" );
                 TokenValue tv        = jsonMapper.treeToValue( valueNode, TokenValue.class );
@@ -1016,72 +1855,338 @@ public class SessionOrchestrator
             }
             else
             {
-                LOG.warnf( "refreshjwt rejected by miniserver: %s — keeping the existing token", describe( root ) );
+                LOG.warnf( "refreshjwt rejected by miniserver (Code=%s) — keeping the existing token",
+                           codeOf( root ) );
             }
         }
         catch ( Exception e )
         {
-            LOG.warnf( "refreshjwt reply parse failed: %s — keeping the existing token", e.getMessage() );
+            LOG.warnf( "refreshjwt reply parse failed: %s — keeping the existing token", LogText.reason( e ) );
         }
-        finally
+    }
+
+    // ==========================================================================
+    //  Text frames on an established session
+    // ==========================================================================
+
+    /** How long after a refresh was sent a reply may still be recognised by
+     *  its shape alone (see {@link #isTokenRefreshReply}). */
+    private static final long REFRESH_REPLY_WINDOW_NANOS = TimeUnit.SECONDS.toNanos( 60 );
+
+    /** True while a {@code refreshjwt} was sent and its reply not yet seen. */
+    private volatile boolean refreshPending     = false;
+    /** {@link System#nanoTime()} of the last {@code refreshjwt} send. */
+    private volatile long    refreshSentAtNanos = 0L;
+
+    /**
+     * Route a text frame received on an established session:
+     * <ul>
+     *   <li>the reply to our own {@code refreshjwt} → update the token;</li>
+     *   <li>the reply to another token command → nothing to do (the answer
+     *       to a {@code killtoken} of ours arrives on a session that is
+     *       already stopped — see {@link Attempt#onCancelReply});</li>
+     *   <li>anything else is the Miniserver's answer to a command → forwarded
+     *       to the observers ({@code CommandResponsePublisher} republishes it
+     *       on the {@code command_response} MQTT topic).</li>
+     * </ul>
+     * Token replies are NEVER forwarded: a {@code refreshjwt} reply carries
+     * the new token, and {@code killtoken} echoes the token hash and the user
+     * name — none of that belongs on the MQTT broker.
+     */
+    private void onEstablishedText( String message )
+    {
+        JsonNode root = null;
+        try
         {
-            // Always go back to RUNNING regardless of refresh outcome.
-            tracker.transition( SessionState.RUNNING );
-            // Schedule the next periodic refresh.
-            tokenRefreshScheduler.scheduleNext( this::refreshToken );
+            root = jsonMapper.readTree( message );
+        }
+        catch ( JsonProcessingException notJson )
+        {
+            // Not JSON — cannot be a token reply. Forward as is; the
+            // publisher logs it and republishes it verbatim.
+        }
+
+        if ( root != null )
+        {
+            String control = plainControl( root );
+            if ( isTokenRefreshReply( root, control ) )
+            {
+                LOG.debug( "← refreshjwt reply" );
+                onTokenRefreshReply( root );
+                return;
+            }
+            if ( isTokenCommand( control ) )
+            {
+                LOG.debugf( "← reply to a token command (Code=%s) — not forwarded to MQTT", codeOf( root ) );
+                return;
+            }
+        }
+        commandResponseEvent.fire( new MiniserverCommandResponseEvent( message ) );
+    }
+
+    /**
+     * The {@code LL.control} of a reply, in clear. The Miniserver echoes the
+     * command it answers; for a command we sent encrypted the echo is the
+     * encrypted form, which we decrypt with the session key. Returns the raw
+     * value when it is not encrypted, {@code null} when there is none.
+     */
+    private String plainControl( JsonNode root )
+    {
+        JsonNode controlNode = root.path( "LL" ).path( "control" );
+        if ( !controlNode.isTextual() )
+        {
+            return null;
+        }
+        String raw = controlNode.asText();
+        try
+        {
+            return crypto.decryptControl( raw );
+        }
+        catch ( RuntimeException notEncrypted )
+        {
+            return raw;
         }
     }
 
     /**
-     * Operator-triggered token kill — sends
-     * {@code jdev/sys/killtoken/{hash}/{user}} (encrypted) to invalidate
-     * the token on the miniserver side, then closes the WS locally.
-     * <p>
-     * Same hashing strategy as {@link #refreshToken()}: HMAC of the current
-     * token under the {@code getkey} hash key. If we can't send the kill
-     * (no token, not RUNNING, network failure), we still close the local
-     * WS — the operator's intent is to drop the session immediately.
+     * Is this frame the reply to our {@code refreshjwt}?
+     * <ol>
+     *   <li>Normal case — the echoed command says so.</li>
+     *   <li>Safety net — a refresh was sent less than a minute ago and the
+     *       reply has the shape of a token ({@code LL.value} is an object
+     *       with {@code validUntil}), which no answer to a control command
+     *       has. Covers a control echo we could not read.</li>
+     * </ol>
      */
-    public void killToken()
+    private boolean isTokenRefreshReply( JsonNode root, String control )
     {
-        MiniserverToken token = tracker.token().orElse( null );
-        if ( token == null )
+        if ( startsWithCommand( control, config.miniserver().cmd().refreshToken() ) )
         {
-            LOG.info( "killToken: no token to kill — just disconnecting" );
-            disconnect( "no token to kill" );
-            return;
+            return true;
         }
-        if ( tracker.state() != SessionState.RUNNING )
+        if ( refreshPending && System.nanoTime() - refreshSentAtNanos < REFRESH_REPLY_WINDOW_NANOS )
         {
-            LOG.warnf( "killToken: state is %s (not RUNNING) — closing local without sending killtoken", tracker.state() );
-            disconnect( "kill token while not RUNNING" );
-            return;
+            JsonNode value = root.path( "LL" ).path( "value" );
+            return value.isObject() && value.has( "validUntil" );
+        }
+        return false;
+    }
+
+    /** A reply to one of the token commands (get / refresh / kill). */
+    private boolean isTokenCommand( String control )
+    {
+        var cmd = config.miniserver().cmd();
+        return startsWithCommand( control, cmd.refreshToken() )
+               || startsWithCommand( control, cmd.killToken() )
+               || startsWithCommand( control, cmd.requestToken() );
+    }
+
+    /**
+     * {@code control} starts with the command stem. The Miniserver echoes a
+     * {@code jdev/…} request either as {@code jdev/…} or as {@code dev/…},
+     * so the leading {@code j} is ignored on both sides.
+     */
+    private static boolean startsWithCommand( String control, String stem )
+    {
+        if ( control == null || stem == null || stem.isBlank() )
+        {
+            return false;
+        }
+        return withoutJsonPrefix( control ).startsWith( withoutJsonPrefix( stem ) );
+    }
+
+    private static String withoutJsonPrefix( String command )
+    {
+        return command.startsWith( "jdev/" ) ? command.substring( 1 ) : command;
+    }
+
+    /** {@code LL.Code} / {@code LL.code} of a reply, {@code "?"} when absent. */
+    private static String codeOf( JsonNode root )
+    {
+        JsonNode ll = root.path( "LL" );
+        return ll.path( "Code" ).asText( ll.path( "code" ).asText( "?" ) );
+    }
+
+    /** The {@code LL.reason} of a reply, empty when it carries none. */
+    private static String reasonOf( JsonNode root )
+    {
+        return root.path( "LL" ).path( "reason" ).asText( "" );
+    }
+
+    /**
+     * How the wait for the Miniserver's reaction to a {@code killtoken}
+     * ended: a reply carrying {@code replyCode}, a Close frame carrying
+     * {@code closeCode}, or neither — the connection was lost.
+     */
+    private record CancelEnd( String replyCode, Integer closeCode )
+    {
+        static final CancelEnd LOST = new CancelEnd( null, null );
+
+        static CancelEnd replied( String code )
+        {
+            return new CancelEnd( code, null );
         }
 
+        static CancelEnd closed( int code )
+        {
+            return new CancelEnd( null, code );
+        }
+    }
+
+    /** What became of a request to cancel the token on the Miniserver. */
+    public enum TokenCancellation
+    {
+        /** The Miniserver confirmed it — by a reply, or the way it was seen to: by closing the connection. */
+        CONFIRMED( "cancelled on the Miniserver" ),
+        /** The Miniserver answered with a refusal. */
+        REFUSED( "the Miniserver refused the cancellation — the token stays valid until it expires" ),
+        /** The request was sent; the session was closed without an answer. */
+        NO_ANSWER( "the Miniserver did not answer the cancellation — not confirmed" ),
+        /** The request could not be made: hash key not obtained, frame not sent. */
+        NOT_SENT( "the cancellation could not be sent to the Miniserver — the token stays valid until it expires" ),
+        /** No established session, hence no token to cancel. */
+        NO_SESSION( "no established session — no token to cancel" ),
+        /** Not asked for: {@code loxone.miniserver.security.token.kill-on-close=false}. */
+        NOT_ASKED( "left as it is (loxone.miniserver.security.token.kill-on-close=false)" );
+
+        private final String description;
+
+        TokenCancellation( String description )
+        {
+            this.description = description;
+        }
+
+        /** True when the Miniserver confirmed the cancellation. */
+        public boolean confirmed()
+        {
+            return this == CONFIRMED;
+        }
+
+        /** A few words for the operator. */
+        public String description()
+        {
+            return description;
+        }
+    }
+
+    /**
+     * Operator-triggered token kill: asks the Miniserver to cancel the token,
+     * whatever {@code loxone.miniserver.security.token.kill-on-close} says,
+     * then closes the session — whatever the answer: the operator's intent
+     * is to drop it. The session stays down until the next connect.
+     *
+     * @return what became of the cancellation
+     */
+    public TokenCancellation killToken()
+    {
+        return stop( "token killed (miniserver-side + local)", true );
+    }
+
+    /**
+     * Asks the Miniserver to cancel {@code token} and waits for its answer.
+     *
+     * <p>"Communicating with the Miniserver", §Killing tokens: a token is to
+     * be killed as soon as it is no longer needed — it keeps the token
+     * storage of the Miniserver clean. The command is
+     * {@code jdev/sys/killtoken/{tokenHash}/{user}}, sent encrypted like the
+     * refresh, with the same hash: HMAC of the token under the key of a
+     * {@code getkey} request.
+     *
+     * <p><b>How the Miniserver answers — measured, the document does not say</b>
+     * (Gen2, firmware 17.3.11.12, 2026-11-29): it sends no reply. About ten
+     * milliseconds after the command it closes the WebSocket with a normal
+     * closure (code 1000). The token is cancelled: a {@code checktoken} made
+     * with it on the next connection is refused (code 401), and the next
+     * login receives another token. That closure is therefore taken as the
+     * confirmation. A reply with code 200 — what the document promises of any
+     * command — is one too; a reply with another code is a refusal; a
+     * connection that ends otherwise (transport error, another close code)
+     * confirms nothing.
+     *
+     * <p>Called for a session that is ALREADY marked stopped (see
+     * {@link #stop} and {@link #shutdown()}), on its still open socket:
+     * whatever the Miniserver does in return — a close, an answer, nothing —
+     * cannot bring the session back, and is neither an error nor a reason to
+     * reconnect. A reply is picked out of the frames of that stopped
+     * connection by {@link Attempt#onCancelReply}; its end is reported by
+     * {@link Attempt#endCancelWait}.
+     *
+     * <p>Bounded: the request for the key, the command and the wait for the
+     * Miniserver take {@value #TOKEN_CANCEL_WAIT_MS} ms at most all together.
+     * Never throws, never holds {@code lifecycleLock} (HTTP and WebSocket
+     * I/O).
+     */
+    private TokenCancellation cancelTokenOf( Attempt session, MiniserverToken token )
+    {
+        long                           deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos( tokenCancelWaitMs );
+        CompletableFuture< CancelEnd > answer   = new CompletableFuture<>();
+        session.cancelReply = answer;
         try
         {
-            String userDecoded = decodeBase64( config.miniserver().security().credentials().user() );
-            String body        = http.fetchHashKey( userDecoded );
-            String hashKey     = parser.parseHashKey( body );
-            String tokenHash   = crypto.hashToken( hashKey, token.token() );
-            // cmd.killToken() in config has a trailing slash already
-            // (jdev/sys/killtoken/) — just append the hash then user.
-            String plain     = config.miniserver().cmd().killToken() + tokenHash + "/" + userDecoded;
-            String encrypted = crypto.encryptCommand( plain );
-            LOG.info( "→ encrypted killtoken (miniserver-side invalidation)" );
-            webSocket.sendText( encrypted );
-            // Give the miniserver ~500ms to process and ack. Fire-and-forget
-            // — we don't parse the reply, we just want to be sure the frame
-            // made it onto the wire before we close the socket.
-            try { Thread.sleep( 500 ); }
-            catch ( InterruptedException ie ) { Thread.currentThread().interrupt(); }
+            try
+            {
+                String user    = decodeBase64( config.miniserver().security().credentials().user() );
+                String hashKey = parser.parseHashKey( http.fetchHashKey( user, Duration.ofMillis( millisLeft( deadline ) ) ) );
+                // cmd.killToken() ends with a slash (jdev/sys/killtoken/).
+                String plain = config.miniserver().cmd().killToken() + crypto.hashToken( hashKey, token.token() ) + "/" + user;
+                LOG.info( "→ encrypted killtoken (the token is cancelled on the Miniserver before the session is closed)" );
+                webSocket.sendText( session, crypto.encryptCommand( plain ) );
+            }
+            catch ( Exception e )
+            {
+                LOG.warnf( "The token could not be cancelled on the Miniserver (%s) — it stays valid until it expires",
+                           LogText.reason( e ) );
+                return TokenCancellation.NOT_SENT;
+            }
+
+            CancelEnd end;
+            try
+            {
+                end = answer.get( millisLeft( deadline ), TimeUnit.MILLISECONDS );
+            }
+            catch ( InterruptedException e )
+            {
+                Thread.currentThread().interrupt();
+                LOG.warn( "Interrupted while waiting for the Miniserver to confirm the cancellation of the token — not confirmed" );
+                return TokenCancellation.NO_ANSWER;
+            }
+            catch ( ExecutionException | TimeoutException e )
+            {
+                LOG.warnf( "The Miniserver neither answered nor closed the connection within %d ms of the cancellation of the token — not confirmed",
+                           ( Long ) tokenCancelWaitMs );
+                return TokenCancellation.NO_ANSWER;
+            }
+
+            if ( end.replyCode() != null )
+            {
+                if ( "200".equals( end.replyCode() ) )
+                {
+                    LOG.info( "Token cancelled on the Miniserver (it answered Code=200)" );
+                    return TokenCancellation.CONFIRMED;
+                }
+                LOG.warnf( "The Miniserver refused to cancel the token (Code=%s) — it stays valid until it expires", end.replyCode() );
+                return TokenCancellation.REFUSED;
+            }
+            if ( end.closeCode() != null && end.closeCode() == java.net.http.WebSocket.NORMAL_CLOSURE )
+            {
+                LOG.info( "Token cancelled on the Miniserver (it closed the connection: its way of answering a killtoken)" );
+                return TokenCancellation.CONFIRMED;
+            }
+            LOG.warnf( "The connection ended (%s) before the Miniserver confirmed the cancellation of the token — not confirmed",
+                       end.closeCode() == null ? "connection lost" : "close code " + end.closeCode() );
+            return TokenCancellation.NO_ANSWER;
         }
-        catch ( Exception e )
+        finally
         {
-            LOG.warnf( "killToken send failed: %s — closing local anyway", e.getMessage() );
+            session.cancelReply = null;
         }
-        // Always close local. Operator's intent is to drop.
-        disconnect( "token killed (miniserver-side + local)" );
+    }
+
+    /** Milliseconds left before {@code deadlineNanos} — at least one, so that
+     *  it is always a valid timeout. */
+    private static long millisLeft( long deadlineNanos )
+    {
+        return Math.max( 1L, TimeUnit.NANOSECONDS.toMillis( deadlineNanos - System.nanoTime() ) );
     }
 
     // ==========================================================================
@@ -1114,237 +2219,5 @@ public class SessionOrchestrator
             return "";
         }
         return new String( Base64.getDecoder().decode( value ), java.nio.charset.StandardCharsets.UTF_8 );
-    }
-
-    private CompletableFuture< MiniserverToken > failNow( String reason )
-    {
-        SessionState before = tracker.state();
-        tracker.fail( reason );
-        SessionException ex = new SessionException( reason );
-        inFlight.completeExceptionally( ex );
-
-        // Re-arm the reconnect scheduler when the failure happened
-        // MID-CONNECTION (state was CONNECTING). The classic
-        // trigger is `webSocket.connect()` throwing SessionException
-        // synchronously because the miniserver is unreachable — typically
-        // during the firmware-reboot window right after an OUT_OF_SERVICE
-        // event. Without this re-arm, the JdkAdapter's onClose never
-        // fires (the WS was never opened in the first place) and the
-        // existing onClose-path reschedule (HandshakeListener#onClose →
-        // reconnectScheduler.scheduleReconnect) is bypassed — so attempt
-        // #1 happens, fails, and the binding goes silent forever waiting
-        // for an event that will never come. Operator was then forced to
-        // click "Connect" in the web dashboard manually.
-        //
-        // Why guard on `before == CONNECTING`:
-        //   - failNow is also called for pre-connection prereqs that
-        //     need operator intervention (e.g. "Public key not loaded —
-        //     run bootstrap before connecting" — line 159). For those
-        //     the state is still DISCONNECTED when failNow runs;
-        //     auto-rescheduling would just spam the same failure every
-        //     few seconds without the operator being able to fix it.
-        //   - When `webSocket.connect()` is reached, we've already
-        //     transitioned to CONNECTING (line 166). That's the unique
-        //     signature of "we tried, network refused" — exactly the
-        //     case worth retrying with backoff.
-        //
-        // Why NORMAL policy: the WS was never opened so no LoxoneCloseCode
-        // was received. NORMAL is the default exponential-backoff policy,
-        // matching what an unstable network would get from a 1005/1006
-        // RFC close code.
-        if ( before == SessionState.CONNECTING
-             && config.miniserver().reconnect().enable() )
-        {
-            reconnectScheduler.scheduleReconnect(
-                    this::doReconnect,
-                    effectivePolicy( LoxoneCloseCode.ReconnectPolicy.NORMAL ) );
-        }
-        return inFlight;
-    }
-
-    private void failHandshake( String reason, Throwable cause )
-    {
-        LOG.warnf( "Handshake FAILED: %s", reason );
-        tracker.fail( reason );
-        if ( inFlight != null && !inFlight.isDone() )
-        {
-            SessionException ex = cause != null
-                                  ? new SessionException( reason, cause )
-                                  : new SessionException( reason );
-            inFlight.completeExceptionally( ex );
-        }
-        webSocket.close( "handshake failed" );
-    }
-
-    // =====================================================================
-    //  Outbound commands from MQTT subscribers
-    //  ─────────────────────────────────────────────────────────────────────
-    //  CommandSubscriber parses inbound MQTT payloads and fires CDI events.
-    //  We observe them here, build the plain Loxone command, encrypt it with
-    //  the active session key, and forward to the WebSocket. Anything received
-    //  outside of the
-    //  RUNNING state is dropped — there's no point queuing commands that
-    //  reference a stale session.
-    // =====================================================================
-
-    /**
-     * Forward an {@link MiniserverCommand} (UUID + Loxone command string)
-     * to the Miniserver as an encrypted WS text frame. Command path:
-     * <pre>
-     *   {cmd.prefix.root}{uuid}/{command}
-     *   e.g. "jdev/sps/io/1072755d-024f-4540-…/AI1/on"
-     * </pre>
-     */
-    public void onMiniserverCommand( @Observes MiniserverCommandEvent event )
-    {
-        MiniserverCommand cmd = event.command();
-        if ( cmd == null || cmd.uuid() == null || cmd.command() == null )
-        {
-            LOG.warn( "Received null/incomplete MiniserverCommand — dropped" );
-            return;
-        }
-        String plain   = config.miniserver().cmd().prefix().root() + cmd.uuid() + "/" + cmd.command();
-        String auditId = cmd.uuid() + "/" + cmd.command();
-        dispatchInbound( "command", auditId, plain );
-    }
-
-    /**
-     * Forward an {@link MiniserverApiConnectorSetCommand} as an encrypted
-     * {@code SET(…)} frame. Built path:
-     * <pre>
-     *   {cmd.prefix.root}{vti}/SET({functionBlock};{input};{value})
-     *   e.g. "jdev/sps/io/VTI-LumiereBureau/SET(Lico;Lc1;Pulse)"
-     * </pre>
-     */
-    public void onMiniserverApiSet( @Observes MiniserverApiConnectorSetCommandEvent event )
-    {
-        MiniserverApiConnectorSetCommand c = event.apiConnector();
-        if ( c == null || c.virtualInputText() == null )
-        {
-            LOG.warn( "Received null/incomplete MiniserverApiConnectorSetCommand — dropped" );
-            return;
-        }
-        String set     = "/SET(" + c.functionBlock() + ";" + c.input() + ";" + c.value() + ")";
-        String plain   = config.miniserver().cmd().prefix().root() + c.virtualInputText() + set;
-        String auditId = c.virtualInputText() + set;
-        dispatchInbound( "api-set", auditId, plain );
-    }
-
-    /**
-     * Hand an inbound MQTT command to the single dedicated worker for
-     * encryption + WS send. The enqueue is non-blocking (O(1)) so the caller
-     * — the HiveMQ broker network event loop — is freed immediately; the
-     * worker runs the synchronous (up-to-5s) WS send off that loop, preserving
-     * FIFO order.
-     *
-     * <p>Overflow (queue full) is dropped in a controlled, observable way
-     * ({@code DROP-QUEUE-FULL} audit + {@code queue_full} drop metric) rather
-     * than blocking the broker connection or growing memory without bound. The
-     * {@link SessionState#RUNNING} check is deferred to the worker so the audit
-     * reflects the session state at actual send time.
-     */
-    private void dispatchInbound( String label, String auditId, String plain )
-    {
-        try
-        {
-            inboundCommandExecutor.execute( () ->
-            {
-                if ( tracker.state() != SessionState.RUNNING )
-                {
-                    LOG.warnf( "Dropping %s %s — session is %s (not RUNNING)", label, auditId, tracker.state() );
-                    COMMANDS_LOG.infof( "%s|DROP-NOT-RUNNING|%s", label, auditId );
-                    return;
-                }
-                boolean ok = sendEncryptedCommand( label, plain );
-                COMMANDS_LOG.infof( "%s|%s|%s", label, ok ? "SENT" : "SEND-FAILED", auditId );
-            } );
-        }
-        catch ( RejectedExecutionException full )
-        {
-            LOG.warnf( "Inbound command queue FULL (capacity=%d) — dropping %s %s. A sustained flood or a "
-                       + "stalled Miniserver link is backing commands up.",
-                       ( Integer ) config.transport().security().inboundQueueCapacity(), label, auditId );
-            COMMANDS_LOG.infof( "%s|DROP-QUEUE-FULL|%s", label, auditId );
-            metricsInstance.get().recordDrop( MqttMetrics.REASON_QUEUE_FULL );
-        }
-    }
-
-    /** Common encrypt + send. Logs the plain command at DEBUG (operator
-     *  audit) and only at WARN on failure (no secret leakage at INFO).
-     *  Returns {@code true} iff the encrypted frame was handed to the socket. */
-    private boolean sendEncryptedCommand( String label, String plain )
-    {
-        try
-        {
-            String encrypted = crypto.encryptCommand( plain );
-            if ( encrypted == null )
-            {
-                LOG.warnf( "Could not encrypt %s command (encryptCommand returned null) — dropped: %s",
-                           label, plain );
-                return false;
-            }
-            LOG.debugf( "→ encrypted %s: %s", label, plain );
-            webSocket.sendText( encrypted );
-            return true;
-        }
-        catch ( RuntimeException e )
-        {
-            LOG.warnf( e, "Could not send %s command: %s", label, plain );
-            return false;
-        }
-    }
-
-    /**
-     * Public hook for the admin-command pipeline. Encrypts and sends
-     * an arbitrary {@code jdev/sps/...} command via the active WS
-     * session. Caller is responsible for state validation; this method
-     * does NOT check {@link SessionState#RUNNING} (the
-     * {@code MiniserverAdminCommandClient} does that upstream before
-     * registering its pending future).
-     *
-     * <p>Wraps the private {@link #sendEncryptedCommand} with the
-     * {@code "admin"} label for log-trace clarity.
-     */
-    public void sendEncryptedAdminCommand( String plainCommand )
-    {
-        sendEncryptedCommand( "admin", plainCommand );
-    }
-
-    /** Outcome of a synchronous {@link #sendCommand} from the REST / Commands-page path. */
-    public enum SendResult
-    {
-        SENT, NOT_RUNNING, SEND_FAILED
-    }
-
-    /**
-     * Synchronous command send for the REST / Commands-page path: builds
-     * {@code {cmd.prefix.root}{uuid}/{command}}, encrypts it and sends it over
-     * the active WebSocket, returning the outcome so the UI gets immediate
-     * feedback.
-     *
-     * <p>Unlike the MQTT ingress — queued on a dedicated worker to protect the
-     * broker event loop (see {@link #dispatchInbound}) — this runs on the
-     * caller's REST worker thread (a human in the LAN, low volume), so a
-     * synchronous blocking send is fine and desirable. Audited to the
-     * {@code commands} log as {@code rest|SENT|…} / {@code SEND-FAILED} /
-     * {@code DROP-NOT-RUNNING}.
-     */
-    public SendResult sendCommand( String uuid, String command )
-    {
-        if ( uuid == null || uuid.isBlank() || command == null || command.isBlank() )
-        {
-            return SendResult.SEND_FAILED;
-        }
-        String auditId = uuid + "/" + command;
-        if ( tracker.state() != SessionState.RUNNING )
-        {
-            LOG.warnf( "Dropping REST command %s — session is %s (not RUNNING)", auditId, tracker.state() );
-            COMMANDS_LOG.infof( "rest|DROP-NOT-RUNNING|%s", auditId );
-            return SendResult.NOT_RUNNING;
-        }
-        String  plain = config.miniserver().cmd().prefix().root() + uuid + "/" + command;
-        boolean ok    = sendEncryptedCommand( "rest", plain );
-        COMMANDS_LOG.infof( "rest|%s|%s", ok ? "SENT" : "SEND-FAILED", auditId );
-        return ok ? SendResult.SENT : SendResult.SEND_FAILED;
     }
 }

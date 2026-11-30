@@ -9,6 +9,7 @@ import com.quaddan.iot.loxmq.config.LoxoneConfig;
 import com.quaddan.iot.loxmq.miniserver.command.MiniserverCommandResponseEvent;
 import com.quaddan.iot.loxmq.miniserver.crypto.LoxoneCryptoException;
 import com.quaddan.iot.loxmq.miniserver.crypto.LoxoneCryptoService;
+import com.quaddan.iot.loxmq.testresources.LogCapture;
 import io.quarkus.test.junit.QuarkusMock;
 import io.quarkus.test.junit.QuarkusTest;
 import jakarta.enterprise.event.Event;
@@ -18,6 +19,7 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -110,6 +112,27 @@ class CommandResponsePublisherTest
         var spec = config.transport().topics().publish().commandResponse();
         var pub  = fake.lastOn( spec.topic() );
         assertThat( new String( pub.payload(), StandardCharsets.UTF_8 ) ).isEqualTo( reply );
+    }
+
+    @Test
+    @DisplayName( "an answer that is not JSON is published as it is; the log gets its beginning, on one line" )
+    void notJson_isPublishedWhole_andLoggedShort()
+    {
+        // A line break, then what would look like another entry of the log.
+        String reply = "not json\n2026-11-29 12:00:00.000|main|ERROR|forged entry " + "x".repeat( 5_000 );
+
+        List< String > lines = LogCapture.linesOf(
+                "com.quaddan.iot.loxmq.transport.publish.CommandResponsePublisher",
+                () -> bus.fire( new MiniserverCommandResponseEvent( reply ) ) );
+
+        var spec = config.transport().topics().publish().commandResponse();
+        assertThat( new String( fake.lastOn( spec.topic() ).payload(), StandardCharsets.UTF_8 ) )
+                .as( "downstream still gets everything" ).isEqualTo( reply );
+        assertThat( lines ).as( "no entry of the log holds a line break" ).noneMatch( l -> l.contains( "\n" ) );
+        List< String > warned = lines.stream().filter( l -> l.contains( "not valid JSON" ) ).toList();
+        assertThat( warned ).hasSize( 1 );
+        assertThat( warned.get( 0 ) ).contains( "not json\\n2026-11-29" ).contains( "chars)" );
+        assertThat( warned.get( 0 ).length() ).as( "a line, not the whole answer" ).isLessThan( 600 );
     }
 
     @Test

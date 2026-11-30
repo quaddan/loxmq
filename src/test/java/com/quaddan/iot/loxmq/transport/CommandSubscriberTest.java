@@ -8,6 +8,7 @@ package com.quaddan.iot.loxmq.transport;
 import com.quaddan.iot.loxmq.config.LoxoneConfig;
 import com.quaddan.iot.loxmq.miniserver.command.MiniserverApiConnectorSetCommandEvent;
 import com.quaddan.iot.loxmq.miniserver.command.MiniserverCommandEvent;
+import com.quaddan.iot.loxmq.testresources.LogCapture;
 import com.quaddan.iot.loxmq.transport.subscribe.InboundCommandGate;
 import io.quarkus.test.junit.QuarkusMock;
 import io.quarkus.test.junit.QuarkusTest;
@@ -206,6 +207,100 @@ class CommandSubscriberTest
         assertThat( recorder.cmds ).isEmpty();
     }
 
+    // ---- what cannot be a command is refused, and the audit log stays one entry per line ----
+
+    @Test
+    @DisplayName( "command without uuid ⇒ DROP-MALFORMED in the audit log (not QUEUED), no event" )
+    @Timeout( value = 5, unit = TimeUnit.SECONDS )
+    void commandWithoutUuid_isDropped()
+    {
+        var topic = config.transport().topics().subscribe().command().topic();
+
+        List< String > audit = LogCapture.linesOf( "commands", () ->
+                fake.deliverInbound( topic, topic, "{\"command\":\"on\"}".getBytes( StandardCharsets.UTF_8 ) ) );
+
+        assertThat( recorder.cmds ).isEmpty();
+        assertThat( audit ).hasSize( 1 );
+        assertThat( audit.get( 0 ) ).contains( "|DROP-MALFORMED|" ).contains( "err=uuid is missing" ).doesNotContain( "QUEUED" );
+    }
+
+    @Test
+    @DisplayName( "control character in the uuid ⇒ dropped, and written to the audit log as an escape" )
+    @Timeout( value = 5, unit = TimeUnit.SECONDS )
+    void controlCharacterInTheUuid_isDropped()
+    {
+        var topic = config.transport().topics().subscribe().command().topic();
+
+        // "abc\ndef" in JSON: a real line break inside the uuid once parsed.
+        List< String > audit = LogCapture.linesOf( "commands", () -> fake.deliverInbound(
+                topic, topic, "{\"uuid\":\"abc\\ndef\",\"command\":\"on\"}".getBytes( StandardCharsets.UTF_8 ) ) );
+
+        assertThat( recorder.cmds ).isEmpty();
+        assertThat( audit ).hasSize( 1 );
+        assertThat( audit.get( 0 ) ).contains( "|DROP-MALFORMED|" ).contains( "err=uuid contains a control character" );
+    }
+
+    @Test
+    @DisplayName( "text after the JSON, on a second line, cannot forge an entry: the audit line stays on ONE line" )
+    @Timeout( value = 5, unit = TimeUnit.SECONDS )
+    void secondLineInThePayload_cannotForgeAnAuditEntry()
+    {
+        var    topic  = config.transport().topics().subscribe().command().topic();
+        String forged = "{\"uuid\":\"abc\",\"command\":\"on\"}\n2026-11-29 12:00:00.000|" + topic + "|SENT|door/unlock";
+
+        List< String > audit = LogCapture.linesOf( "commands", () ->
+                fake.deliverInbound( topic, topic, forged.getBytes( StandardCharsets.UTF_8 ) ) );
+
+        assertThat( audit ).hasSize( 1 );
+        assertThat( audit.get( 0 ) ).doesNotContain( "\n" ).contains( "\\n2026-11-29 12:00:00.000" );
+    }
+
+    @Test
+    @DisplayName( "JSON null on …/command ⇒ dropped, no exception" )
+    @Timeout( value = 5, unit = TimeUnit.SECONDS )
+    void jsonNull_isDropped()
+    {
+        var topic = config.transport().topics().subscribe().command().topic();
+
+        List< String > audit = LogCapture.linesOf( "commands", () ->
+                fake.deliverInbound( topic, topic, "null".getBytes( StandardCharsets.UTF_8 ) ) );
+
+        assertThat( recorder.cmds ).isEmpty();
+        assertThat( audit ).hasSize( 1 );
+        assertThat( audit.get( 0 ) ).contains( "|DROP-MALFORMED|" );
+    }
+
+    @Test
+    @DisplayName( "a value with a line break is a valid command (free text) ⇒ event fired, audit line still on one line" )
+    @Timeout( value = 5, unit = TimeUnit.SECONDS )
+    void valueWithALineBreak_isAccepted()
+    {
+        var topic = config.transport().topics().subscribe().command().topic();
+
+        List< String > audit = LogCapture.linesOf( "commands", () -> fake.deliverInbound(
+                topic, topic, "{\"uuid\":\"VTI-Message\",\"command\":\"line 1\\nline 2\"}".getBytes( StandardCharsets.UTF_8 ) ) );
+
+        assertThat( recorder.cmds ).hasSize( 1 );
+        assertThat( recorder.cmds.get( 0 ).command().command() ).isEqualTo( "line 1\nline 2" );
+        assertThat( audit ).allSatisfy( line -> assertThat( line ).doesNotContain( "\n" ) );
+    }
+
+    @Test
+    @DisplayName( "API SET without value ⇒ DROP-MALFORMED, no event (it would be sent as the word \"null\")" )
+    @Timeout( value = 5, unit = TimeUnit.SECONDS )
+    void apiSetWithoutValue_isDropped()
+    {
+        var topic = config.transport().topics().subscribe().api().topic();
+
+        List< String > audit = LogCapture.linesOf( "commands", () -> fake.deliverInbound( topic, topic,
+                "{\"virtual_input_text\":\"VTI\",\"function_block\":\"Lico\",\"input\":\"Lc1\"}"
+                        .getBytes( StandardCharsets.UTF_8 ) ) );
+
+        assertThat( recorder.apis ).isEmpty();
+        assertThat( audit ).hasSize( 1 );
+        assertThat( audit.get( 0 ) ).contains( "|DROP-MALFORMED|" ).contains( "err=value is missing" );
+    }
+
     @Test
     @DisplayName( "retained command (well-formed) ⇒ dropped with WARN, NO event fired (production safety)" )
     @Timeout( value = 5, unit = TimeUnit.SECONDS )
@@ -279,13 +374,14 @@ class CommandSubscriberTest
         // to exactly the configured cap. The default 4096-byte cap is
         // applied as a strict greater-than — a payload of length == cap
         // passes through. We start with a real command then pad the
-        // "command" field's value with spaces up to the budget.
+        // "command" field's value up to the budget (with a letter: a
+        // command made of blanks only is refused as missing).
         int    max     = config.transport().security().maxInboundPayloadBytes();
         var    topic   = config.transport().topics().subscribe().command().topic();
         String prefix  = "{\"uuid\":\"1072755d-024f-4540-ffff112233445566/AI1\",\"command\":\"";
         String suffix  = "\"}";
         int    padLen  = max - prefix.length() - suffix.length();
-        String pad     = " ".repeat( padLen );
+        String pad     = "A".repeat( padLen );
         byte[] payload = ( prefix + pad + suffix ).getBytes( StandardCharsets.UTF_8 );
 
         // Sanity — confirm we built exactly maxBytes.
@@ -293,9 +389,9 @@ class CommandSubscriberTest
 
         fake.deliverInbound( topic, topic, payload );
 
-        // Still a valid command; the leading-space command string isn't
-        // a real Loxone command but the parse succeeds and the event
-        // fires (the cap is the only thing being exercised here).
+        // Still a valid command; the padded command string isn't a real
+        // Loxone command but the parse succeeds and the event fires (the
+        // cap is the only thing being exercised here).
         assertThat( recorder.cmds ).hasSize( 1 );
     }
 

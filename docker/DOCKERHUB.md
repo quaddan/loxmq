@@ -16,7 +16,7 @@ users/groups, logs).
 | Tag | Contents | Architectures |
 |-----|----------|---------------|
 | `native` | GraalVM native binary, ~175 MB, instant start | `linux/amd64` |
-| `jvm` | Temurin 25 fast-jar, ~360 MB | `linux/amd64`, `linux/arm64` |
+| `jvm` | Java version, ~360 MB | `linux/amd64`, `linux/arm64` |
 | `latest` | same as `jvm` | `linux/amd64`, `linux/arm64` |
 | `<version>-native` / `<version>-jvm` | pinned release | as above |
 

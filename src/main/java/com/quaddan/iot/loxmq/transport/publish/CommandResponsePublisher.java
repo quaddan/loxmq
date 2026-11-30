@@ -15,6 +15,7 @@ import com.quaddan.iot.loxmq.miniserver.command.MiniserverCommandResponseEvent;
 import com.quaddan.iot.loxmq.miniserver.crypto.LoxoneCryptoException;
 import com.quaddan.iot.loxmq.miniserver.crypto.LoxoneCryptoService;
 import com.quaddan.iot.loxmq.transport.MqttClient;
+import com.quaddan.iot.loxmq.util.logging.LogText;
 import jakarta.enterprise.event.Observes;
 import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
@@ -112,7 +113,7 @@ public class CommandResponsePublisher
         // DEBUG (not TRACE) — 🚂 marks a publish, wrapped in 🕹 to mark
         // it as a command-response payload.
         LOG.debugf( "🚂 Published ⇨ 🕹%s🕹 ⏏ Topic ⇨ %s ⏏ QoS ⇨ %d ⏏ Retained ⇨ %s",
-                    payload, spec.topic(), ( Integer ) spec.qos(), ( Boolean ) spec.retain() );
+                    LogText.oneLine( payload ), spec.topic(), ( Integer ) spec.qos(), ( Boolean ) spec.retain() );
     }
 
     /**
@@ -137,8 +138,11 @@ public class CommandResponsePublisher
         catch ( JsonProcessingException ex )
         {
             // Malformed JSON — unexpected, deserves a log. Publish
-            // verbatim so downstream still gets something.
-            LOG.warnf( ex, "Command response is not valid JSON — publish verbatim: %s", raw );
+            // verbatim so downstream still gets something. The log gets
+            // the beginning of it, on one line: it is text from outside,
+            // of any size.
+            LOG.warnf( "Command response is not valid JSON (%s) — published as it is: %s",
+                       LogText.oneLine( ex.getOriginalMessage() ), LogText.preview( raw ) );
             return raw;
         }
         if ( !( root.path( "LL" ) instanceof ObjectNode llNode ) )
@@ -166,7 +170,7 @@ public class CommandResponsePublisher
             // as LoxoneCryptoException so a single catch covers all
             // "not encrypted" outcomes.
             LOG.debugf( "control field not encrypted (decrypt declined: %s) — publish verbatim",
-                        ex.getMessage() );
+                        LogText.reason( ex ) );
             return raw;
         }
         llNode.put( "control", decrypted );

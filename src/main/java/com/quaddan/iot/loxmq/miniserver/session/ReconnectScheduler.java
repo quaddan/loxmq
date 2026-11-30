@@ -6,6 +6,8 @@
 package com.quaddan.iot.loxmq.miniserver.session;
 
 import com.quaddan.iot.loxmq.config.LoxoneConfig;
+import com.quaddan.iot.loxmq.util.AppThreads;
+import com.quaddan.iot.loxmq.util.logging.LogText;
 import io.quarkus.runtime.Shutdown;
 import io.quarkus.runtime.Startup;
 import jakarta.annotation.PostConstruct;
@@ -14,9 +16,9 @@ import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
 
 import java.time.Duration;
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -37,9 +39,12 @@ import java.util.concurrent.atomic.AtomicReference;
  *       {@code initialDelay × multiplier^attempts}, capped at
  *       {@code maxDelay}, with ±{@code jitterFactor}×100 % random noise.</li>
  *   <li>{@link LoxoneCloseCode.ReconnectPolicy#LONG_PAUSE LONG_PAUSE}:
- *       jump straight to {@code maxDelay}, regardless of attempt count.
- *       Used when the miniserver explicitly signals "wait it out" (firmware
- *       update, slot exhaustion, login block).</li>
+ *       wait {@code longPause}, regardless of attempt count. Used when the
+ *       miniserver explicitly asks the client to stay away (login block,
+ *       slot exhaustion).</li>
+ *   <li>{@link LoxoneCloseCode.ReconnectPolicy#OUT_OF_SERVICE OUT_OF_SERVICE}:
+ *       fixed cadence for a reboot / firmware update — {@code
+ *       outOfService.initialDelay} first, then {@code outOfService.retryInterval}.</li>
  *   <li>{@link LoxoneCloseCode.ReconnectPolicy#DO_NOT_RECONNECT DO_NOT_RECONNECT}:
  *       no schedule, attempts counter reset, prior schedule cancelled.
  *       Used when the binding cannot recover without operator action (user
@@ -55,6 +60,10 @@ import java.util.concurrent.atomic.AtomicReference;
  * Only one pending reconnect is allowed at a time. A new
  * {@code scheduleReconnect} cancels the previous one — useful when the
  * operator manually disconnects+reconnects while a backoff is pending.
+ * The methods that change the schedule are {@code synchronized}: "cancel the
+ * previous one, count the attempt, plan the next one" is one indivisible
+ * step, so two threads reporting the same lost connection can never leave
+ * two timers running.
  *
  * <h3>{@link Startup} — eager initialization</h3>
  * Same rationale as {@link LoxApp3Cache}: this bean is first touched
@@ -71,19 +80,22 @@ public class ReconnectScheduler
     @Inject
     LoxoneConfig config;
 
-    private       ScheduledExecutorService                executor;
+    private       ScheduledThreadPoolExecutor             executor;
     private final AtomicReference< ScheduledFuture< ? > > pendingRef = new AtomicReference<>();
     private final AtomicInteger                           attemptRef = new AtomicInteger( 0 );
+
+    /** Policy and delay of the reconnect planned last — what the next attempt
+     *  is waiting for. */
+    private volatile LoxoneCloseCode.ReconnectPolicy      lastPolicy;
+    private volatile Duration                             lastDelay  = Duration.ZERO;
 
     @PostConstruct
     void init()
     {
-        executor = Executors.newSingleThreadScheduledExecutor( r ->
-                                                               {
-                                                                   Thread t = new Thread( r, "loxone-reconnect-scheduler" );
-                                                                   t.setDaemon( true );
-                                                                   return t;
-                                                               } );
+        executor = new ScheduledThreadPoolExecutor( 1, AppThreads.daemon( "loxone-reconnect-scheduler" ) );
+        // A cancelled reconnect leaves the queue at once instead of sitting
+        // there until its delay elapses (a long pause can be hours away).
+        executor.setRemoveOnCancelPolicy( true );
     }
 
     @Shutdown
@@ -114,45 +126,91 @@ public class ReconnectScheduler
      * policy. Operators who want to manage reconnects externally can
      * disable the scheduler entirely.
      */
-    public Duration scheduleReconnect( Runnable attempt, LoxoneCloseCode.ReconnectPolicy policy )
+    public synchronized Duration scheduleReconnect( Runnable attempt, LoxoneCloseCode.ReconnectPolicy policy )
     {
-        if ( !config.miniserver().reconnect().enable() )
+        if ( refuses( policy ) )
         {
-            LOG.info( "Reconnect scheduler disabled by config — not scheduling" );
-            return Duration.ZERO;
-        }
-        if ( policy == LoxoneCloseCode.ReconnectPolicy.DO_NOT_RECONNECT )
-        {
-            LOG.warn( "Reconnect policy is DO_NOT_RECONNECT — staying offline (operator intervention required)" );
-            cancel();
-            attemptRef.set( 0 );
             return Duration.ZERO;
         }
 
         // Cancel any prior schedule before picking up a fresh slot.
         cancel();
 
-        int      attempts = attemptRef.incrementAndGet();
-        Duration delay    = computeDelay( policy, attempts );
+        return plan( attempt, policy, attemptRef.incrementAndGet() );
+    }
+
+    /**
+     * Re-plan the reconnect that is already counted, under another policy.
+     * Used when the reason for a disconnection becomes clearer AFTER the
+     * reconnect was planned — typically a WebSocket close code that arrives
+     * once the failure has already been handled (login blocked, user
+     * disabled, Miniserver going out of service).
+     *
+     * <p>Unlike {@link #scheduleReconnect} this does not count a new attempt:
+     * it is still the same disconnection.
+     */
+    public synchronized Duration replan( Runnable attempt, LoxoneCloseCode.ReconnectPolicy policy )
+    {
+        if ( refuses( policy ) )
+        {
+            return Duration.ZERO;
+        }
+        cancel();
+
+        int attempts = Math.max( 1, attemptRef.get() );
+        attemptRef.set( attempts );
+        return plan( attempt, policy, attempts );
+    }
+
+    /** The cases where nothing is planned: scheduler switched off, or a
+     *  policy that forbids reconnecting. */
+    private boolean refuses( LoxoneCloseCode.ReconnectPolicy policy )
+    {
+        if ( !config.miniserver().reconnect().enable() )
+        {
+            LOG.info( "Reconnect scheduler disabled by config — not scheduling" );
+            return true;
+        }
+        if ( policy == LoxoneCloseCode.ReconnectPolicy.DO_NOT_RECONNECT )
+        {
+            LOG.warn( "Reconnect policy is DO_NOT_RECONNECT — staying offline (operator intervention required)" );
+            cancel();
+            attemptRef.set( 0 );
+            return true;
+        }
+        return false;
+    }
+
+    private Duration plan( Runnable attempt, LoxoneCloseCode.ReconnectPolicy policy, int attempts )
+    {
+        Duration delay = computeDelay( policy, attempts );
+        lastPolicy = policy;
+        lastDelay  = delay;
         LOG.infof( "Scheduling reconnect attempt #%d in %s (policy=%s)",
                    ( Integer ) attempts, delay, policy );
-
-        ScheduledFuture< ? > future = executor.schedule( () ->
-                                                         {
-                                                             try
-                                                             {
-                                                                 attempt.run();
-                                                             }
-                                                             catch ( RuntimeException e )
-                                                             {
-                                                                 // The orchestrator's connect() returns a CompletableFuture;
-                                                                 // we expect the runnable to be fire-and-forget here. Failures
-                                                                 // arrive via the orchestrator's onClose path, which will
-                                                                 // call scheduleReconnect again — closing the loop.
-                                                                 LOG.warnf( "Reconnect runnable threw: %s", e.getMessage() );
-                                                             }
-                                                         }, delay.toMillis(), TimeUnit.MILLISECONDS );
-        pendingRef.set( future );
+        try
+        {
+            pendingRef.set( executor.schedule( () ->
+                                               {
+                                                   try
+                                                   {
+                                                       attempt.run();
+                                                   }
+                                                   catch ( RuntimeException e )
+                                                   {
+                                                       // The attempt is fire-and-forget: a failure is reported
+                                                       // through the session's own failure path, which plans
+                                                       // the next attempt — closing the loop.
+                                                       LOG.warnf( "Reconnect runnable threw: %s", LogText.reason( e ) );
+                                                   }
+                                               }, delay.toMillis(), TimeUnit.MILLISECONDS ) );
+        }
+        catch ( RejectedExecutionException shutDown )
+        {
+            // The application is stopping: there is nothing left to reconnect to.
+            LOG.debug( "Reconnect scheduler is shut down — not scheduling" );
+            return Duration.ZERO;
+        }
         return delay;
     }
 
@@ -162,17 +220,29 @@ public class ReconnectScheduler
      * schedule (defensive: no pending reconnect should exist when the session
      * is up, but a race in disconnect+reconnect could leave one).
      */
-    public void notifySuccess()
+    public synchronized void notifySuccess()
     {
-        if ( attemptRef.getAndSet( 0 ) > 0 )
+        if ( attemptRef.get() > 0 )
         {
             LOG.debug( "Reconnect backoff reset (session reached RUNNING)" );
         }
+        reset();
+    }
+
+    /**
+     * Forget the backoff ladder and drop the pending attempt. Called when the
+     * operator takes over — a manual connect or disconnect: whatever happens
+     * next starts from {@code initialDelay} again, not from where an earlier
+     * series of failures had left the ladder.
+     */
+    public synchronized void reset()
+    {
+        attemptRef.set( 0 );
         cancel();
     }
 
     /** Cancel the pending schedule, if any. Idempotent. */
-    public void cancel()
+    public synchronized void cancel()
     {
         ScheduledFuture< ? > prev = pendingRef.getAndSet( null );
         if ( prev != null )
@@ -185,6 +255,24 @@ public class ReconnectScheduler
     public int attemptCount()
     {
         return attemptRef.get();
+    }
+
+    /** Policy of the reconnect planned last ({@code null} before the first one). */
+    LoxoneCloseCode.ReconnectPolicy lastPlannedPolicy()
+    {
+        return lastPolicy;
+    }
+
+    /** Delay of the reconnect planned last. */
+    Duration lastPlannedDelay()
+    {
+        return lastDelay;
+    }
+
+    /** Timers still waiting to fire — 0 or 1 by contract (test seam). */
+    int liveTimers()
+    {
+        return executor.getQueue().size();
     }
 
     /** True if a reconnect attempt is scheduled but not yet fired. */
@@ -204,7 +292,7 @@ public class ReconnectScheduler
      *
      * <p>Formula:
      * <pre>{@code
-     *  LONG_PAUSE → maxDelay (no jitter — operator should see consistent waits)
+     *  LONG_PAUSE → longPause (no jitter — operator should see consistent waits)
      *  NORMAL     → initialDelay × multiplier^(attempts-1)
      *               capped at maxDelay,
      *               then ±jitterFactor noise (uniform random)
@@ -229,7 +317,7 @@ public class ReconnectScheduler
 
         if ( policy == LoxoneCloseCode.ReconnectPolicy.LONG_PAUSE )
         {
-            return rc.maxDelay();
+            return rc.longPause();
         }
 
         // Exponential ladder, capped.

@@ -392,9 +392,10 @@ loxone:
 
     # loxone.boot.halt-on-failure — exits the JVM with code 1 if the boot
     # chain (MQTT → bootstrap → session) fails on its VERY FIRST attempt.
-    # For systemd deployments, this lets Restart=on-failure take over and
-    # StartLimitBurst surface the error in `systemctl status` (operator
-    # must fix the config). The knob only applies pre-RUNNING — once Boot
+    # For systemd deployments, this lets Restart=on-failure take over: a new
+    # start attempt every RestartSec, with no start limit, until the broker
+    # and the Miniserver are reachable (a config error shows as a restart
+    # loop in `systemctl status`). The knob only applies pre-RUNNING — once Boot
     # 3/3 ✓ is reached, post-RUNNING session drops are handled by
     # ReconnectScheduler (retry forever, never exit).
     #
@@ -402,6 +403,18 @@ loxone:
     # (local dev without systemd, or external monitoring that drives restart
     # policy → manual retry via POST /api/v1/bootstrap + /connect).
     halt-on-failure: true
+
+  # ==========================================================================
+  #  loxone.management.* — operator-facing UI surface (dashboard + REST + health)
+  # ==========================================================================
+  management:
+    # Default web-UI colour theme before any per-user toggle (localStorage):
+    #   auto  → follow the browser/OS prefers-color-scheme (historical behaviour)
+    #   light | dark → force that theme as the default.
+    # A user's explicit ☀️/🌙 toggle always overrides this. Read synchronously by
+    # js/theme.js via <html data-default-theme> (no flash). Override per-deployment
+    # via env LOXONE_MANAGEMENT_DEFAULT_THEME=light.
+    default-theme: ${LOXONE_MANAGEMENT_DEFAULT_THEME:auto}
 
   # ==========================================================================
   #  loxone.miniserver.*
@@ -450,18 +463,42 @@ loxone:
         # WebSocket endpoint path on the Miniserver (RFC 6455). Stable across
         # firmware versions; rarely needs changing.
         path: /ws/rfc6455
-        # How often the binding sends the Loxone `keepalive` command on the
-        # open WebSocket to keep the session alive and detect a dead link.
+        # How often the Loxone `keepalive` command is sent on the open
+        # WebSocket. Its one purpose: tell the Miniserver that this client is
+        # still there (it closes a connection on which the client sent nothing
+        # for five minutes). It does not decide whether the connection is
+        # alive — the two settings below do.
         # ISO-8601 duration "PnDTnHnMnS" (java.time.Duration; see the
         # "Time units" note in the header).
         keepalive-interval: PT60S
-        # Missed-response watchdog: declare the Miniserver link dead and force
-        # a reconnect once no keepalive response has arrived for
-        # keepalive-interval × keepalive-max-missed. Catches a half-open TCP
-        # connection (e.g. a Miniserver reboot that leaves no RST) that the
-        # WebSocket layer never surfaces as onClose/onError. Default 3 ⇒ ~3 min
-        # at the 60 s interval. Minimum 1.
-        keepalive-max-missed: 3
+        # The line is watched once the session is established. A Miniserver
+        # that vanishes — power cut, cable pulled, frozen — closes nothing:
+        # no Close frame, no error, and what is written to the connection is
+        # still accepted by the system for many minutes. Only its silence
+        # tells.
+        #   ping-after-silence: nothing received for this long ⇒ a WebSocket
+        #     Ping is sent, and again every such span while the silence lasts.
+        #     A Miniserver that is there answers at once. While it sends
+        #     states, no Ping goes out. Must be shorter than the limit below.
+        #   lost-after-silence: nothing received for this long — no state, no
+        #     answer to the Pings ⇒ the connection is lost: it is ended with
+        #     close code 1006 and the reconnection starts at once. PT0S: the
+        #     line is not watched.
+        ping-after-silence: PT3S
+        lost-after-silence: PT10S
+        # Longest time one connection attempt may take, from opening the
+        # WebSocket to the session being established. Past it the attempt is
+        # abandoned and a new one is planned — a Miniserver that accepts the
+        # connection but then stays silent cannot leave the session stuck.
+        handshake-timeout: PT30S
+        # Largest message accepted from the Miniserver, in bytes (16 MiB). A
+        # message arrives in pieces put together in memory: one that grows
+        # past this size is dropped while it is being received, counted and
+        # logged. An established connection goes on; during the login that
+        # attempt fails and a new one follows. The largest message of an
+        # installation is its structure file (typically a few hundred
+        # kilobytes).
+        max-message-bytes: 16777216
 
     app:
       # ----------------------------------------------------------------------
@@ -542,6 +579,12 @@ loxone:
       # JWT refresh schedule. The binding refreshes its Loxone token
       # periodically so it never expires mid-session.
       token:
+        # When loxmq closes its session on purpose — it is stopping, or the
+        # operator disconnects — it first asks the Miniserver to cancel its
+        # access token, so that no valid token is left behind (the Loxone
+        # document recommends cancelling a token that is no longer needed).
+        # false: the token is left to expire on its own.
+        kill-on-close: true
         refresh:
           # First daily refresh as an ISO-8601 local time "HH:mm:ss"
           # (java.time.LocalTime).
@@ -564,7 +607,8 @@ loxone:
     reconnect:
       enable: true            # master switch for automatic WS reconnection
       initial-delay: PT1S     # delay before the first reconnect attempt (ISO-8601 duration "PnDTnHnMnS", see header)
-      max-delay: PT2H         # ceiling the backoff delay grows toward (ISO-8601 duration "PnDTnHnMnS", see header)
+      max-delay: PT30S        # ceiling the backoff delay grows toward — short: once the Miniserver is back (after a power cut, for instance) the session is back within that time (ISO-8601 duration "PnDTnHnMnS", see header)
+      long-pause: PT2H        # wait applied when the Miniserver asks the client to stay away: login blocked (4003), no free event slot (4008)
       multiplier: 2.0         # each failed attempt multiplies the delay by this
       jitter-factor: 0.2      # ±fraction of randomness added to avoid thundering herd
       # Out-of-service reconnect timing — applied instead of the exponential
@@ -604,9 +648,28 @@ loxone:
       # Off by default; when true you must also add 7 to states-to-decode below but Loxone subscription to weather mesasge is required.
       weather: false
 
+    firmware-check:
+      # Compare the installed firmware with the latest one published by
+      # Loxone each time a session with the Miniserver is established. It is
+      # the only request loxmq sends to the internet (update.loxone.com).
+      # false: the check only runs when asked for (button on the dashboard,
+      # POST /api/v1/firmware/check).
+      automatic: true
+
     # Which state-table types to decode (V17.0 spec: 2=Value, 3=Text, 4=DayTimer,
     # 7=Weather). Add 7 to enable weather (requires subscription.weather=true).
     states-to-decode: 2,3,4
+
+    # Before each message the Miniserver sends a header that tells what the
+    # message is and how large it is going to be, in bytes. Every message —
+    # state table, text reply, structure file — is held against it.
+    # enforce: a message of another size, or one without a header of its own,
+    #          is refused: a table is not decoded, a text is not processed
+    #          (during the handshake the attempt fails and a new one is
+    #          planned) — nothing doubtful is published or acted upon.
+    # observe: it is handled as before; the difference is only counted and
+    #          logged.
+    header-check: enforce
 
   # ==========================================================================
   #  loxone.transport.* (MQTT v5 broker)
@@ -742,6 +805,16 @@ loxone:
           topic: ${loxone.transport.topics.root}/${loxone.miniserver.app.id}/out_of_service
           qos: ${loxone.transport.topics.qos}
           retain: false
+        # Is the connection to the Miniserver established? One retained JSON
+        # message — {"connected":true|false,"since":"…","reason":"…"} —
+        # published at each change and at each connection to the broker.
+        # (The `will` topic above, `status`, says something else: whether
+        # loxmq itself is connected to the broker. A consumer needs both:
+        # `status` = online AND connected = true.)
+        miniserver-status:
+          topic: ${loxone.transport.topics.root}/${loxone.miniserver.app.id}/miniserver_status
+          qos: ${loxone.transport.topics.qos}
+          retain: true
         # State-table topics — schema kept stable so existing downstream
         # consumers (Home Assistant + custom integrations) work without
         # rewiring. The numeric suffix is the Loxone identifier (2 = value, 3 = text,

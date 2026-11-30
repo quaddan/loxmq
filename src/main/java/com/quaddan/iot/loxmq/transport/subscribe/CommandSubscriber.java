@@ -15,6 +15,7 @@ import com.quaddan.iot.loxmq.miniserver.command.MiniserverCommandEvent;
 import com.quaddan.iot.loxmq.transport.MqttClient;
 import com.quaddan.iot.loxmq.transport.MqttConnectedEvent;
 import com.quaddan.iot.loxmq.transport.MqttMetrics;
+import com.quaddan.iot.loxmq.util.logging.LogText;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.enterprise.event.Event;
 import jakarta.enterprise.event.Observes;
@@ -210,20 +211,25 @@ public class CommandSubscriber
         }
         String body = new String( payload, StandardCharsets.UTF_8 );
         // TRACE — ⏏ between fields, ⇨ between key/value.
-        LOG.tracef( "Command arrived. Topic ⇨ %s ⏏ Message ⇨ %s", topic, body );
+        LOG.tracef( "Command arrived. Topic ⇨ %s ⏏ Message ⇨ %s", topic, LogText.oneLine( body ) );
         try
         {
-            MiniserverCommand cmd = jsonMapper.readValue( body, MiniserverCommand.class );
+            MiniserverCommand cmd     = jsonMapper.readValue( body, MiniserverCommand.class );
+            String            problem = cmd == null ? "no command in the message" : cmd.problem();
+            if ( problem != null )
+            {
+                LOG.warnf( "Command refused on %s — %s (payload=%s)", topic, problem, LogText.oneLine( body ) );
+                dropMalformed( topic, body, problem );
+                return;
+            }
             commandEvent.fire( new MiniserverCommandEvent( cmd ) );
-            COMMANDS_LOG.infof( "%s|QUEUED|%s", topic, body );
+            COMMANDS_LOG.infof( "%s|QUEUED|%s", topic, LogText.oneLine( body ) );
         }
         catch ( JsonProcessingException e )
         {
             LOG.warnf( "Could not parse command JSON on %s — dropped (payload=%s, error=%s)",
-                       topic, body, e.getOriginalMessage() );
-            COMMANDS_LOG.infof( "%s|DROP-MALFORMED|%s|err=%s",
-                                topic, body, e.getOriginalMessage() );
-            metrics.recordDrop( MqttMetrics.REASON_MALFORMED );
+                       topic, LogText.oneLine( body ), LogText.oneLine( e.getOriginalMessage() ) );
+            dropMalformed( topic, body, e.getOriginalMessage() );
         }
     }
 
@@ -264,22 +270,36 @@ public class CommandSubscriber
         }
         String body = new String( payload, StandardCharsets.UTF_8 );
         // TRACE — ⏏ between fields, ⇨ between key/value.
-        LOG.tracef( "API connector SET arrived. Topic ⇨ %s ⏏ Message ⇨ %s", topic, body );
+        LOG.tracef( "API connector SET arrived. Topic ⇨ %s ⏏ Message ⇨ %s", topic, LogText.oneLine( body ) );
         try
         {
             MiniserverApiConnectorSetCommand cmd =
                     jsonMapper.readValue( body, MiniserverApiConnectorSetCommand.class );
+            String problem = cmd == null ? "no command in the message" : cmd.problem();
+            if ( problem != null )
+            {
+                LOG.warnf( "API SET refused on %s — %s (payload=%s)", topic, problem, LogText.oneLine( body ) );
+                dropMalformed( topic, body, problem );
+                return;
+            }
             apiSetEvent.fire( new MiniserverApiConnectorSetCommandEvent( cmd ) );
-            COMMANDS_LOG.infof( "%s|QUEUED|%s", topic, body );
+            COMMANDS_LOG.infof( "%s|QUEUED|%s", topic, LogText.oneLine( body ) );
         }
         catch ( JsonProcessingException e )
         {
             LOG.warnf( "Could not parse API SET JSON on %s — dropped (payload=%s, error=%s)",
-                       topic, body, e.getOriginalMessage() );
-            COMMANDS_LOG.infof( "%s|DROP-MALFORMED|%s|err=%s",
-                                topic, body, e.getOriginalMessage() );
-            metrics.recordDrop( MqttMetrics.REASON_MALFORMED );
+                       topic, LogText.oneLine( body ), LogText.oneLine( e.getOriginalMessage() ) );
+            dropMalformed( topic, body, e.getOriginalMessage() );
         }
+    }
+
+    /** Audit line + counter for a message that is not a usable command:
+     *  not JSON, or JSON whose content cannot be sent (see
+     *  {@code MiniserverCommand.problem()}). */
+    private void dropMalformed( String topic, String body, String error )
+    {
+        COMMANDS_LOG.infof( "%s|DROP-MALFORMED|%s|err=%s", topic, LogText.oneLine( body ), LogText.oneLine( error ) );
+        metrics.recordDrop( MqttMetrics.REASON_MALFORMED );
     }
 
     /** True when the payload exceeds the configured cap. A zero / negative
@@ -290,15 +310,14 @@ public class CommandSubscriber
         return max > 0 && payload != null && payload.length > max;
     }
 
-    /** Truncate the payload for safe WARN logging — caps at 200 chars,
-     *  escapes line breaks. */
+    /** Truncate the payload for safe logging — caps at 200 bytes, writes
+     *  line breaks and other control characters as escapes. */
     private static String previewBody( byte[] payload )
     {
         if ( payload == null || payload.length == 0 )
         { return "(empty)"; }
         int max = 200;
-        String s = new String( payload, 0, Math.min( payload.length, max ), StandardCharsets.UTF_8 )
-                           .replace( "\n", "\\n" ).replace( "\r", "\\r" );
+        String s = LogText.oneLine( new String( payload, 0, Math.min( payload.length, max ), StandardCharsets.UTF_8 ) );
         return payload.length > max ? s + "…" : s;
     }
 }

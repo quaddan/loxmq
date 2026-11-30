@@ -12,11 +12,15 @@ Wants = network-online.target
 # is requested (and vice-versa).
 Conflicts = loxmq-jvm.service
 
-# Crash-loop guard: 3 starts in 5 min then stop. Avoids hammering
-# certbot / DNS when the config is broken. Must live in [Unit] (not
-# [Service]) — otherwise `systemd-analyze verify` warns "Unknown key".
-StartLimitIntervalSec = 300
-StartLimitBurst = 3
+# No start limit: keep retrying forever (one attempt every RestartSec, see
+# [Service]). loxmq exits when the broker or the Miniserver is not reachable
+# at start; after a power cut they can take several minutes to come back.
+# With a start limit systemd would give up after a few attempts and leave the
+# service down until someone runs `systemctl reset-failed`. A wrong
+# configuration is still easy to spot: the unit restarts in a loop and the
+# reason is in the journal. Must live in [Unit] (not [Service]) — otherwise
+# `systemd-analyze verify` warns "Unknown key".
+StartLimitIntervalSec = 0
 
 [Service]
 Type = simple
@@ -31,10 +35,10 @@ WorkingDirectory = /opt/loxmq
 # Profile — sourced from /etc/loxmq/env (key `QUARKUS_PROFILE`).
 # Not hardcoded here: setting `Environment=QUARKUS_PROFILE=prod` in the unit
 # would break the staging deployment — the unit file is shared between the two
-# environments; it is the LXC-specific env file (`staging` vs `prod`) that
-# distinguishes them. `scripts/bootstrap/{staging,prod}_bootstrap.sh` sets the right value.
+# environments; it is the env file of each host (`staging` vs `prod`) that
+# distinguishes them.
 # Expected values: `staging` or `prod` (do NOT use `production` —
-# Quarkus would look for `application-production.yml`, which does not exist,
+# Quarkus would look for `application-production.yaml`, which does not exist,
 # and would silently fall back to the base config = disaster in prod).
 
 # Secrets that must NOT be in any config file under version control.
@@ -56,8 +60,8 @@ Environment = "LOG_DIR=/var/lib/loxmq/logs"
 # Same problem as LOG_DIR: the default value
 # `loxone.miniserver.cache.directory=cache` (relative) resolved under
 # /opt/loxmq/cache/, which is readonly. CACHE_DIR=/var/lib/...
-# redirects to the writable path (cf. ReadWritePaths below + directory
-# created by scripts/bootstrap/{staging,prod}_bootstrap.sh).
+# redirects to the writable path (cf. ReadWritePaths below; the directory
+# is created at installation time, see service/README.md).
 Environment = "CACHE_DIR=/var/lib/loxmq/cache"
 
 # Stdout + stderr to journald — `journalctl -u loxmq-native.service`
@@ -84,10 +88,9 @@ ExecStart = /opt/loxmq/loxmq
 
 # Restart policy — same shape as the JVM unit. 45 s back-off is enough to
 # avoid hammering certbot / DNS resolution when a transient outage trips the
-# binding. RestartMode=direct so the binding goes through its @PreDestroy
-# disconnect cleanly before relaunch.
+# binding. On a stop or a restart asked through systemctl, the program has
+# TimeoutStopSec to close its connections cleanly.
 Restart = on-failure
-RestartMode = direct
 RestartSec = 45s
 TimeoutStopSec = 30s
 

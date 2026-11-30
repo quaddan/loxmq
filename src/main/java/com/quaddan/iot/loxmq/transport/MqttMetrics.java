@@ -5,10 +5,13 @@
 
 package com.quaddan.iot.loxmq.transport;
 
+import com.quaddan.iot.loxmq.miniserver.message.BinaryStatesDecoder;
+import com.quaddan.iot.loxmq.miniserver.message.MessageGate;
 import com.quaddan.iot.loxmq.miniserver.session.KeepAliveScheduler;
 import com.quaddan.iot.loxmq.miniserver.session.MiniserverConnectedEvent;
 import com.quaddan.iot.loxmq.miniserver.session.SessionTracker;
 import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.FunctionCounter;
 import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
@@ -33,9 +36,20 @@ import java.time.Duration;
  *       Pushed by {@link HiveMqClient#publish}.</td></tr>
  *   <tr><td>Counter</td><td>{@code binding.mqtt.inbound.dropped{reason}}</td>
  *       <td>Inbound messages on {@code …/command} or {@code …/api} that
- *       the binding refused to act on. {@code reason} ∈
- *       {@code retained|oversized|malformed}. Pushed by
- *       {@code CommandSubscriber}.</td></tr>
+ *       the binding did not act on. {@code reason} ∈
+ *       {@code retained|oversized|malformed|disabled} (pushed by
+ *       {@code CommandSubscriber}) and
+ *       {@code queue_full|not_running|send_failed} (pushed by
+ *       {@code SessionOrchestrator}).</td></tr>
+ *   <tr><td>Counter</td><td>{@code binding.mqtt.outbound.dropped{reason}}</td>
+ *       <td>Messages the binding wanted to publish and could not:
+ *       {@code not_connected} (the broker is away) or {@code failed}
+ *       (the broker did not take it). Pushed by
+ *       {@link HiveMqClient#publish}.</td></tr>
+ *   <tr><td>Counter</td><td>{@code binding.miniserver.decoding.failures}</td>
+ *       <td>Binary frames of the Miniserver that could not be decoded
+ *       and were dropped. Read from
+ *       {@link BinaryStatesDecoder#decodingFailures()} at scrape time.</td></tr>
  *   <tr><td>Gauge</td><td>{@code binding.session.state.ordinal}</td>
  *       <td>Numeric ordinal of {@code SessionTracker.state()}. Maps to
  *       {@code SessionState.values()} order — 0=DISCONNECTED, etc.
@@ -68,8 +82,8 @@ import java.time.Duration;
  * <h3>Cardinality</h3>
  * No per-topic / per-UUID tags. A miniserver with 1200 controls would
  * blow up Prometheus storage if every state-publish carried its UUID
- * as a tag. The drop counter tag {@code reason} has 3 fixed values —
- * safe. Future per-topic-category counters can be added when the
+ * as a tag. The {@code reason} tag of the drop counters takes a
+ * handful of fixed values — safe. Future per-topic-category counters can be added when the
  * dashboard / Grafana panels actually need them.
  *
  * <h3>{@link Startup} — eager initialization</h3>
@@ -88,6 +102,10 @@ public class MqttMetrics
 
     static final String M_PUBLISHES        = "binding.mqtt.publishes";
     static final String M_DROPPED          = "binding.mqtt.inbound.dropped";
+    static final String M_OUTBOUND_DROPPED = "binding.mqtt.outbound.dropped";
+    static final String M_DECODING_FAILED  = "binding.miniserver.decoding.failures";
+    static final String M_HEADER_CHECKS    = "binding.miniserver.header.checks";
+    static final String M_HEADER_MISMATCH  = "binding.miniserver.header.mismatches";
     static final String M_SESSION_STATE    = "binding.session.state.ordinal";
     static final String M_BROKER_CONNECTED = "binding.broker.connected";
     static final String M_KEEPALIVE_ARMED  = "binding.keepalive.scheduled";
@@ -99,6 +117,15 @@ public class MqttMetrics
     public static final String REASON_MALFORMED  = "malformed";
     public static final String REASON_QUEUE_FULL = "queue_full";
     public static final String REASON_DISABLED   = "disabled";
+    /** The command was accepted but the session was not RUNNING when it had to be sent. */
+    public static final String REASON_NOT_RUNNING = "not_running";
+    /** The session was RUNNING but the command could not be handed to the connection. */
+    public static final String REASON_SEND_FAILED = "send_failed";
+
+    /** Outbound: nothing was sent, the broker is not connected. */
+    public static final String OUTBOUND_NOT_CONNECTED = "not_connected";
+    /** Outbound: the message was handed to the client and the broker did not take it. */
+    public static final String OUTBOUND_FAILED        = "failed";
 
     @Inject
     MeterRegistry      registry;
@@ -108,6 +135,11 @@ public class MqttMetrics
     MqttClient         mqtt;
     @Inject
     KeepAliveScheduler keepAlive;
+    @Inject
+    BinaryStatesDecoder decoder;
+
+    @Inject
+    MessageGate gate;
 
     // Push-style meters held as fields for hot-path performance: the
     // builder lookup is O(meter name + tags hash) — fine on a scrape,
@@ -118,6 +150,10 @@ public class MqttMetrics
     private Counter dropMalformedCounter;
     private Counter dropQueueFullCounter;
     private Counter dropDisabledCounter;
+    private Counter dropNotRunningCounter;
+    private Counter dropSendFailedCounter;
+    private Counter outboundNotConnectedCounter;
+    private Counter outboundFailedCounter;
     private Timer   handshakeTimer;
     private Timer   keepaliveRttTimer;
 
@@ -134,6 +170,27 @@ public class MqttMetrics
         dropMalformedCounter = dropCounter( REASON_MALFORMED );
         dropQueueFullCounter = dropCounter( REASON_QUEUE_FULL );
         dropDisabledCounter  = dropCounter( REASON_DISABLED );
+        dropNotRunningCounter = dropCounter( REASON_NOT_RUNNING );
+        dropSendFailedCounter = dropCounter( REASON_SEND_FAILED );
+
+        outboundNotConnectedCounter = outboundDropCounter( OUTBOUND_NOT_CONNECTED );
+        outboundFailedCounter       = outboundDropCounter( OUTBOUND_FAILED );
+
+        // The decoder keeps the count itself: read it when the metrics are
+        // scraped, so that the two can never disagree.
+        FunctionCounter.builder( M_DECODING_FAILED, decoder, d -> ( double ) d.decodingFailures() )
+                       .description( "Messages of the Miniserver that could not be read and were dropped" )
+                       .register( registry );
+        // The two together are the proof that the check runs: thousands of
+        // checks and no mismatch on a healthy connection.
+        FunctionCounter.builder( M_HEADER_CHECKS, gate, g -> ( double ) g.checked() )
+                       .description( "Messages of the Miniserver (state tables, text messages) whose size was compared "
+                                     + "with the length announced by their header" )
+                       .register( registry );
+        FunctionCounter.builder( M_HEADER_MISMATCH, gate, g -> ( double ) g.mismatches() )
+                       .description( "Messages of the Miniserver that did not match their header: another size than "
+                                     + "announced, a second message after the same header, or no header" )
+                       .register( registry );
 
         handshakeTimer = Timer.builder( M_HANDSHAKE_TIMER )
                               .description( "Miniserver session handshake duration (CONNECTING → RUNNING)" )
@@ -162,7 +219,7 @@ public class MqttMetrics
              .register( registry );
 
         LOG.infof( "MqttMetrics registered — counters=%s, timers=%s, gauges=%s",
-                   "publishes/dropped",
+                   "publishes/inbound-dropped/outbound-dropped/decoding-failures",
                    "handshake/keepalive-rtt",
                    "session-state/broker-connected/keepalive-armed" );
     }
@@ -170,7 +227,16 @@ public class MqttMetrics
     private Counter dropCounter( String reason )
     {
         return Counter.builder( M_DROPPED )
-                      .description( "Inbound MQTT messages dropped by guards (retained / oversized / malformed)" )
+                      .description( "Inbound MQTT commands that were not passed on to the Miniserver, by reason" )
+                      .tag( "reason", reason )
+                      .baseUnit( "messages" )
+                      .register( registry );
+    }
+
+    private Counter outboundDropCounter( String reason )
+    {
+        return Counter.builder( M_OUTBOUND_DROPPED )
+                      .description( "Messages that could not be published on MQTT, by reason" )
                       .tag( "reason", reason )
                       .baseUnit( "messages" )
                       .register( registry );
@@ -186,9 +252,10 @@ public class MqttMetrics
         publishCounter.increment();
     }
 
-    /** Called by {@code CommandSubscriber} from each of its three drop
-     *  paths. Use the {@code REASON_*} constants — typos would create a
-     *  fresh (unbacked) counter and silently break the metric. */
+    /** Called by {@code CommandSubscriber} and {@code SessionOrchestrator}
+     *  each time an inbound command is not passed on. Use the
+     *  {@code REASON_*} constants — an unknown reason is logged and not
+     *  counted. */
     public void recordDrop( String reason )
     {
         switch ( reason )
@@ -198,9 +265,26 @@ public class MqttMetrics
             case REASON_MALFORMED -> dropMalformedCounter.increment();
             case REASON_QUEUE_FULL -> dropQueueFullCounter.increment();
             case REASON_DISABLED -> dropDisabledCounter.increment();
+            case REASON_NOT_RUNNING -> dropNotRunningCounter.increment();
+            case REASON_SEND_FAILED -> dropSendFailedCounter.increment();
             default -> LOG.warnf( "Unknown drop reason '%s' — counter NOT incremented. "
-                                  + "Use one of: %s, %s, %s, %s, %s.",
-                                  reason, REASON_RETAINED, REASON_OVERSIZED, REASON_MALFORMED, REASON_QUEUE_FULL, REASON_DISABLED );
+                                  + "Use one of: %s, %s, %s, %s, %s, %s, %s.",
+                                  reason, REASON_RETAINED, REASON_OVERSIZED, REASON_MALFORMED, REASON_QUEUE_FULL,
+                                  REASON_DISABLED, REASON_NOT_RUNNING, REASON_SEND_FAILED );
+        }
+    }
+
+    /** Called by {@link HiveMqClient#publish} when a message is not
+     *  published. Use the {@code OUTBOUND_*} constants — an unknown reason
+     *  is logged and not counted. */
+    public void recordOutboundDrop( String reason )
+    {
+        switch ( reason )
+        {
+            case OUTBOUND_NOT_CONNECTED -> outboundNotConnectedCounter.increment();
+            case OUTBOUND_FAILED -> outboundFailedCounter.increment();
+            default -> LOG.warnf( "Unknown outbound drop reason '%s' — counter NOT incremented. Use one of: %s, %s.",
+                                  reason, OUTBOUND_NOT_CONNECTED, OUTBOUND_FAILED );
         }
     }
 

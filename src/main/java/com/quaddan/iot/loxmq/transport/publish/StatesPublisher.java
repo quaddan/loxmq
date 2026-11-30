@@ -11,17 +11,26 @@ import com.quaddan.iot.loxmq.config.LoxoneConfig;
 import com.quaddan.iot.loxmq.config.LoxoneConfigHolder;
 import com.quaddan.iot.loxmq.miniserver.message.DayTimerStatesEvent;
 import com.quaddan.iot.loxmq.miniserver.message.DecodedMessages;
+import com.quaddan.iot.loxmq.miniserver.message.StateEventDispatcher;
 import com.quaddan.iot.loxmq.miniserver.message.TextStatesEvent;
 import com.quaddan.iot.loxmq.miniserver.message.ValueStatesEvent;
 import com.quaddan.iot.loxmq.miniserver.message.WeatherStatesEvent;
+import com.quaddan.iot.loxmq.miniserver.session.SessionState;
+import com.quaddan.iot.loxmq.miniserver.session.SessionTracker;
 import com.quaddan.iot.loxmq.transport.MqttClient;
+import com.quaddan.iot.loxmq.transport.MqttConnectedEvent;
 import jakarta.annotation.PostConstruct;
+import jakarta.enterprise.event.Observes;
 import jakarta.enterprise.event.ObservesAsync;
 import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
 import org.jboss.logging.Logger;
 
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
 
 /**
@@ -72,10 +81,27 @@ import java.util.function.Consumer;
  * Per-event-type config under
  * {@code loxone.transport.topics.publish.{value,text,day-timer,weather}-states.*}.
  *
+ * <h3>Last known states — published again when the broker comes back</h3>
+ * The Miniserver sends a state only when it changes. A change that happens
+ * while the broker is unreachable cannot be published, and without further
+ * action the value kept by the broker would stay wrong until that state
+ * changes again. So the publisher remembers the last value of every state
+ * (whether or not it could be published) and, on every
+ * {@link MqttConnectedEvent}, publishes them all again. It also restores the
+ * retained values after a broker that lost its storage.
+ *
+ * <p>The republish runs on the {@link StateEventDispatcher} thread — the one
+ * that also delivers the live state events — so a republished value can
+ * never be sent after a newer live one.
+ *
+ * <p>It only happens while the Miniserver session is RUNNING. If the broker
+ * comes back while the Miniserver is away, nothing is lost: the Miniserver
+ * sends the current value of ALL its states right after each connection, and
+ * those are published normally.
+ *
  * <h3>Out-of-service</h3>
- * Handled in {@link OutOfServiceMqttReconnector} (single observer that
- * publishes the notification then triggers the OOS-specific MQTT
- * reconnect schedule).
+ * Handled in {@link OutOfServiceMqttReconnector} (publishes the
+ * notification; the MQTT session itself is left untouched).
  *
  * <h3>Why {@code @Singleton} + {@link LoxoneConfigHolder} indirection</h3>
  * ArC has a code-generation bug we hit on 2026-05-19: any bean that
@@ -119,10 +145,25 @@ public class StatesPublisher
     MqttClient         mqtt;
     @Inject
     ObjectMapper       jsonMapper;
+    @Inject
+    StateEventDispatcher dispatcher;
+    @Inject
+    SessionTracker       sessionTracker;
 
     /** Shorthand for the cached config — see class javadoc for the
      *  indirection rationale. */
     private LoxoneConfig config() { return configHolder.get(); }
+
+    // Last known states (see class javadoc). Filled on every state event,
+    // connected or not; read when the broker (re)connects.
+    private final Map< String, DecodedMessages.ValueState >     lastValues    = new ConcurrentHashMap<>();
+    private final Map< String, DecodedMessages.TextState >      lastTexts     = new ConcurrentHashMap<>();
+    private final Map< String, DecodedMessages.DayTimerStates > lastDayTimers = new ConcurrentHashMap<>();
+    private final Map< String, DecodedMessages.WeatherStates >  lastWeathers  = new ConcurrentHashMap<>();
+    /** Header of the most recent value / text table — reused, with a fresh
+     *  timestamp and count, to build the republished tables. */
+    private volatile DecodedMessages.Header lastValueHeader;
+    private volatile DecodedMessages.Header lastTextHeader;
 
     private Consumer< ValueStatesEvent > valueConsumer;
     private Consumer< TextStatesEvent >  textConsumer;
@@ -168,6 +209,14 @@ public class StatesPublisher
 
     public void onValueStates( @ObservesAsync ValueStatesEvent event )
     {
+        lastValueHeader = event.valueStates().header();
+        for ( DecodedMessages.ValueState state : event.valueStates().values() )
+        {
+            if ( state.uuid() != null )
+            {
+                lastValues.put( state.uuid(), state );
+            }
+        }
         if ( !mqtt.isConnected() )
         {
             LOG.debug( "MQTT not connected — value-states event dropped" );
@@ -210,6 +259,14 @@ public class StatesPublisher
 
     public void onTextStates( @ObservesAsync TextStatesEvent event )
     {
+        lastTextHeader = event.textStates().header();
+        for ( DecodedMessages.TextState state : event.textStates().values() )
+        {
+            if ( state.uuid() != null )
+            {
+                lastTexts.put( state.uuid(), state );
+            }
+        }
         if ( !mqtt.isConnected() )
         {
             LOG.debug( "MQTT not connected — text-states event dropped" );
@@ -255,6 +312,10 @@ public class StatesPublisher
 
     public void onDayTimerStates( @ObservesAsync DayTimerStatesEvent event )
     {
+        if ( event.dayTimerStates().uuid() != null )
+        {
+            lastDayTimers.put( event.dayTimerStates().uuid(), event.dayTimerStates() );
+        }
         if ( !mqtt.isConnected() )
         {
             LOG.debug( "MQTT not connected — daytimer-states event dropped" );
@@ -273,6 +334,10 @@ public class StatesPublisher
 
     public void onWeatherStates( @ObservesAsync WeatherStatesEvent event )
     {
+        if ( event.weatherStates().uuid() != null )
+        {
+            lastWeathers.put( event.weatherStates().uuid(), event.weatherStates() );
+        }
         if ( !mqtt.isConnected() )
         {
             LOG.debug( "MQTT not connected — weather-states event dropped" );
@@ -281,6 +346,88 @@ public class StatesPublisher
         var spec = config().transport().topics().publish().weatherStates();
         publishJsonBatch( "weather-states[7]", event.weatherStates(),
                           spec.topic(), spec.qos(), spec.retain() );
+    }
+
+    // =====================================================================
+    //  Broker (re)connected — publish the last known states again
+    // =====================================================================
+
+    /**
+     * Fired on every CONNACK (first connection and each reconnection). Only
+     * queues the work: it runs on the ordered state thread, behind the state
+     * events already waiting there (see class javadoc). Synchronous observer
+     * on the MQTT client thread — must return immediately.
+     */
+    public void onMqttConnected( @Observes MqttConnectedEvent event )
+    {
+        dispatcher.execute( this::republishLastKnownStates );
+    }
+
+    /**
+     * Publish the last known value of every state. No-op when nothing was
+     * decoded yet (the first broker connection at start-up comes before the
+     * Miniserver session) or when the broker is gone again. Package-private
+     * for the tests.
+     */
+    void republishLastKnownStates()
+    {
+        if ( lastValues.isEmpty() && lastTexts.isEmpty() && lastDayTimers.isEmpty() && lastWeathers.isEmpty() )
+        {
+            return;
+        }
+        if ( sessionTracker.state() != SessionState.RUNNING )
+        {
+            LOG.debug( "Last known states not republished — the Miniserver session is not RUNNING; "
+                       + "it sends all its states again when it reconnects" );
+            return;
+        }
+        if ( !mqtt.isConnected() )
+        {
+            LOG.debug( "Last known states not republished — MQTT is not connected any more" );
+            return;
+        }
+
+        long now = System.currentTimeMillis();
+
+        // Value and text states go through the same SINGLE / BATCH path as
+        // a live table, wrapped in a table that holds every known state.
+        List< DecodedMessages.ValueState > values      = new ArrayList<>( lastValues.values() );
+        DecodedMessages.Header             valueHeader = lastValueHeader;
+        if ( !values.isEmpty() && valueHeader != null )
+        {
+            valueConsumer.accept( new ValueStatesEvent( new DecodedMessages.ValueStates(
+                    new DecodedMessages.Header( valueHeader.version(), now, valueHeader.source(),
+                                                valueHeader.type(), values.size() ),
+                    values ) ) );
+        }
+
+        List< DecodedMessages.TextState > texts      = new ArrayList<>( lastTexts.values() );
+        DecodedMessages.Header            textHeader = lastTextHeader;
+        if ( !texts.isEmpty() && textHeader != null )
+        {
+            textConsumer.accept( new TextStatesEvent( new DecodedMessages.TextStates(
+                    new DecodedMessages.Header( textHeader.version(), now, textHeader.source(),
+                                                textHeader.type(), texts.size() ),
+                    texts ) ) );
+        }
+
+        var dayTimerSpec = config().transport().topics().publish().dayTimerStates();
+        for ( DecodedMessages.DayTimerStates dayTimer : lastDayTimers.values() )
+        {
+            publishJsonBatch( "day-timer-states[4]", dayTimer,
+                              dayTimerSpec.topic(), dayTimerSpec.qos(), dayTimerSpec.retain() );
+        }
+
+        var weatherSpec = config().transport().topics().publish().weatherStates();
+        for ( DecodedMessages.WeatherStates weather : lastWeathers.values() )
+        {
+            publishJsonBatch( "weather-states[7]", weather,
+                              weatherSpec.topic(), weatherSpec.qos(), weatherSpec.retain() );
+        }
+
+        LOG.infof( "MQTT connected — last known states published again: %d value, %d text, %d daytimer, %d weather",
+                   ( Integer ) values.size(), ( Integer ) texts.size(),
+                   ( Integer ) lastDayTimers.size(), ( Integer ) lastWeathers.size() );
     }
 
     // =====================================================================

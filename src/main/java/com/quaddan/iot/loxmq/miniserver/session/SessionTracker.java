@@ -21,10 +21,18 @@ import java.util.concurrent.atomic.AtomicReference;
  * {@code /api/v1/state}, the readiness probe and the orchestrator itself.
  *
  * <h3>Thread-safety</h3>
- * All slots are held in {@link AtomicReference}. The state machine has
- * exactly ONE writer thread at a time (the JDK WebSocket listener callback,
- * or the orchestrator's connect-initiator thread) so per-field atomic
- * publishes are sufficient — no compound read-modify-writes need locking.
+ * Readers are lock-free: every slot is an {@link AtomicReference}.
+ * <p>
+ * Writers are several — the WebSocket reader thread, REST worker threads
+ * (operator connect / disconnect), the watch on the line, the reconnect
+ * timer and the handshake deadline. The three write methods are therefore
+ * {@code synchronized}: one transition and all its side effects (connected-at,
+ * token, last error, handshake duration) are applied as a whole, so two
+ * concurrent transitions can never leave a mix of both behind.
+ * <p>
+ * Which transition is <em>allowed</em> at a given moment is not decided here:
+ * {@code SessionOrchestrator} serialises that decision under its own
+ * lifecycle lock before calling in.
  */
 @ApplicationScoped
 public class SessionTracker
@@ -111,7 +119,7 @@ public class SessionTracker
      * operator-meaningful "session established" moment, after the LoxAPP3
      * fetch and the status-update subscription are both confirmed.
      */
-    public void transition( SessionState next )
+    public synchronized void transition( SessionState next )
     {
         SessionState prev = stateRef.getAndSet( next );
         Instant      now  = Instant.now();
@@ -172,13 +180,26 @@ public class SessionTracker
         }
     }
 
-    public void fail( String reason )
+    public synchronized void fail( String reason )
     {
         lastErrorRef.set( reason );
         transition( SessionState.FAILED );
     }
 
-    public void setToken( MiniserverToken token )
+    /**
+     * An established session was lost: {@link SessionState#DISCONNECTED},
+     * with what ended it — a close code, a transport error, a line that went
+     * silent. The reason is what the operator sees until the reconnection
+     * starts, and what the consumers of the {@code miniserver_status} topic
+     * are told.
+     */
+    public synchronized void lost( String reason )
+    {
+        lastErrorRef.set( reason );
+        transition( SessionState.DISCONNECTED );
+    }
+
+    public synchronized void setToken( MiniserverToken token )
     {
         MiniserverToken prev = tokenRef.getAndSet( token );
         if ( token == null )

@@ -26,9 +26,8 @@ import java.util.Map;
  * topic (JSON: timestamp, source app id, reason).
  *
  * <h3>Why MQTT is NOT disconnected on OOS</h3>
- * Originally this observer also called
- * {@code MqttReconnectScheduler.triggerOutOfServiceReconnect()} which
- * closed the broker session and scheduled a reconnect 30 s later. The
+ * Originally this observer also closed the broker session and scheduled
+ * a reconnect 30 s later (a scheduler of its own, removed since). The
  * intent was to "synchronise MQTT with the miniserver" — flush a LWT-style
  * {@code …/status=offline} so downstream consumers had a clean signal.
  *

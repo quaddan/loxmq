@@ -6,6 +6,7 @@
 package com.quaddan.iot.loxmq.miniserver.session;
 
 import com.quaddan.iot.loxmq.config.LoxoneConfig;
+import com.quaddan.iot.loxmq.util.logging.LogText;
 import io.quarkus.runtime.Startup;
 import jakarta.annotation.PostConstruct;
 import jakarta.enterprise.context.ApplicationScoped;
@@ -182,9 +183,19 @@ public class LoxApp3Cache
         }
         catch ( IOException e )
         {
-            LOG.warnf( "LoxApp3 cache probe failed (%s) — treating as miss", e.getMessage() );
+            LOG.warnf( "LoxApp3 cache probe failed (%s) — treating as miss", LogText.reason( e ) );
             return false;
         }
+    }
+
+    /**
+     * {@code true} when a structure file is in the cache. Nothing is read:
+     * this says that the file is there, not that it is current (see
+     * {@link #isHit}) nor that it can be parsed.
+     */
+    public boolean isCached()
+    {
+        return Files.isRegularFile( cacheDir().resolve( STRUCTURE_FILE ) );
     }
 
     /** Returns the cached LoxAPP3.json contents, or empty if unreadable. */
@@ -202,7 +213,7 @@ public class LoxApp3Cache
         catch ( IOException e )
         {
             LOG.warnf( "LoxApp3 cache load failed (%s) — caller will fall through to download",
-                       e.getMessage() );
+                       LogText.reason( e ) );
             return Optional.empty();
         }
     }
@@ -233,7 +244,7 @@ public class LoxApp3Cache
         catch ( IOException e )
         {
             LOG.warnf( "LoxApp3 cache store failed (%s) — next reconnect will re-download",
-                       e.getMessage() );
+                       LogText.reason( e ) );
         }
     }
 
@@ -249,7 +260,7 @@ public class LoxApp3Cache
         }
         catch ( IOException e )
         {
-            LOG.warnf( "LoxApp3 cache clear failed (%s)", e.getMessage() );
+            LOG.warnf( "LoxApp3 cache clear failed (%s)", LogText.reason( e ) );
         }
     }
 

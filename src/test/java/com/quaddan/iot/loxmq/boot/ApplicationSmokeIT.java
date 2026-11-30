@@ -93,7 +93,7 @@ class ApplicationSmokeIT
         // "version" is loxmq's own build version (from the Maven artifact),
         // surfaced at the root of the snapshot. Assert it's present rather
         // than pinning a literal so this IT survives version bumps. The shape
-        // comes from ManagementResource.buildState() — see also the matching
+        // comes from ManagementResource.state() — see also the matching
         // unit test in ApplicationSmokeTest#apiStateReturnsConfig.
         //
         // sessionEstablished + broker.connected are both false here because
@@ -146,7 +146,8 @@ class ApplicationSmokeIT
                .then()
                .statusCode( 200 )
                .body( "status", equalTo( "ok" ) )
-               .body( "message", containsString( "no token" ) );
+               .body( "message", containsString( "no token" ) )
+               .body( "tokenCancelled", equalTo( false ) );
     }
 
     // -------- 5. Health aggregate --------

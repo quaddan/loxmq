@@ -1,5 +1,6 @@
 package com.quaddan.iot.loxmq.management;
 
+import com.quaddan.iot.loxmq.miniserver.http.UrlPath;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.annotation.PostConstruct;
@@ -9,8 +10,12 @@ import org.jboss.logging.Logger;
 
 import java.io.InputStream;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 /**
  * Server-side allow-list for {@code POST /api/v1/system-command}, derived at
@@ -45,11 +50,16 @@ public class SystemCommandRegistry
     /** Commands carrying a {@code param} — allowed as {@code <cmd>/<value>}. */
     private Set<String> paramPrefixes = Collections.emptySet();
 
+    /** For a parameterised command, the form its value must have (from the
+     *  catalogue's {@code param.pattern}); no entry = no particular form. */
+    private Map<String, Pattern> valueForms = Collections.emptyMap();
+
     @PostConstruct
     void load()
     {
-        Set<String> exactSet = new LinkedHashSet<>();
-        Set<String> paramSet = new LinkedHashSet<>();
+        Set<String>          exactSet = new LinkedHashSet<>();
+        Set<String>          paramSet = new LinkedHashSet<>();
+        Map<String, Pattern> forms    = new LinkedHashMap<>();
         try ( InputStream in = Thread.currentThread().getContextClassLoader().getResourceAsStream( RESOURCE ) )
         {
             if ( in == null )
@@ -70,6 +80,14 @@ public class SystemCommandRegistry
                     if ( command.has( "param" ) )
                     {
                         paramSet.add( cmd );
+                        String form = command.path( "param" ).path( "pattern" ).asText( "" );
+                        if ( !form.isEmpty() )
+                        {
+                            // A pattern that does not compile ends in the catch
+                            // below: the whole catalogue is refused, not this
+                            // one check skipped.
+                            forms.put( cmd, Pattern.compile( form ) );
+                        }
                     }
                     else
                     {
@@ -85,6 +103,7 @@ public class SystemCommandRegistry
         }
         this.exact = Collections.unmodifiableSet( exactSet );
         this.paramPrefixes = Collections.unmodifiableSet( paramSet );
+        this.valueForms    = Collections.unmodifiableMap( forms );
         LOG.infof( "System-command catalogue loaded: %d fixed + %d parameterised commands allowed",
                    exact.size(), paramPrefixes.size() );
     }
@@ -95,21 +114,71 @@ public class SystemCommandRegistry
      */
     public boolean isAllowed( String cmd )
     {
+        return resolve( cmd ).isPresent();
+    }
+
+    /**
+     * The path to request on the Miniserver for {@code cmd}, or empty when
+     * the command may not run.
+     *
+     * <p>A fixed command is returned as it is. For a parameterised command
+     * {@code <cmd>/<value>}, the value must be <b>one</b> path segment — it
+     * may not hold what would turn it into another address ({@code /},
+     * {@code ?}, {@code #}, {@code %}, {@code &}, a backslash, a control
+     * character, {@code .} or {@code ..}) — and must have the form the
+     * catalogue gives for it, if any. The value is then percent-encoded for
+     * the URL (a space becomes {@code %20}). Without these checks
+     * {@code <cmd>/x/../../<any other command>} would pass the list.
+     */
+    public Optional<String> resolve( String cmd )
+    {
         if ( cmd == null || cmd.isBlank() )
         {
-            return false;
+            return Optional.empty();
         }
         if ( exact.contains( cmd ) )
         {
-            return true;
+            return Optional.of( cmd );
         }
-        for ( String prefix : paramPrefixes )
+        for ( String command : paramPrefixes )
         {
-            if ( cmd.startsWith( prefix + "/" ) && cmd.length() > prefix.length() + 1 )
+            String prefix = command + "/";
+            if ( !cmd.startsWith( prefix ) )
             {
-                return true;
+                continue;
+            }
+            String  value = cmd.substring( prefix.length() );
+            Pattern form  = valueForms.get( command );
+            if ( !isOneSegment( value ) || ( form != null && !form.matcher( value ).matches() ) )
+            {
+                return Optional.empty();
+            }
+            try
+            {
+                return Optional.of( prefix + UrlPath.segment( value ) );
+            }
+            catch ( IllegalArgumentException notUsable )
+            {
+                return Optional.empty();
             }
         }
-        return false;
+        return Optional.empty();
+    }
+
+    private static boolean isOneSegment( String value )
+    {
+        if ( value.isBlank() || value.equals( "." ) || value.equals( ".." ) )
+        {
+            return false;
+        }
+        for ( int i = 0; i < value.length(); i++ )
+        {
+            char c = value.charAt( i );
+            if ( c == '/' || c == '\\' || c == '?' || c == '#' || c == '%' || c == '&' || Character.isISOControl( c ) )
+            {
+                return false;
+            }
+        }
+        return true;
     }
 }

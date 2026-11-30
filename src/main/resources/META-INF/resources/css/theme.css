@@ -1,0 +1,63 @@
+/* ==========================================================================
+   loxmq — theme tokens + light-theme overrides.
+
+   Dark is the default: each page's inline <style> defines the base palette in
+   :root. This file adds a few new tokens and overrides the "chrome" tokens when
+   the document carries data-theme="light". The light selector
+   :root[data-theme="light"] outranks a plain :root (attribute + pseudo-class),
+   so it wins regardless of load order — no need to touch each page's defaults.
+
+   Buttons are deliberately NOT re-coloured: the action palette
+   (--accent / --accent-up / --accent-warn / --accent-down) is used as button
+   FILLS and stays identical in both themes. Only the accent used as TEXT /
+   border flips (--accent-ink) so it stays readable on a light background.
+   ========================================================================== */
+
+:root
+{
+    /* Accent used as TEXT / border (same blue as --accent in the dark theme). */
+    --accent-ink: #58a6ff;
+
+    /* Console surfaces (log viewer, raw-result <pre>). Kept dark in BOTH themes
+       — a terminal-style block on a light page — so log-level colours stay
+       readable and we avoid re-tuning them. */
+    --bg-code: #0a0d12;
+    --fg-code: #c9d1d9;
+}
+
+:root[data-theme="light"]
+{
+    --bg:             #f6f8fa;   /* page background — soft off-white            */
+    --bg-panel:       #ffffff;   /* panels / cards — white, lift off the page   */
+    --bg-panel-hover: #eef1f4;   /* hover                                        */
+    --fg:             #1f2328;   /* primary text   (~15:1 on --bg)              */
+    --fg-dim:         #59636e;   /* secondary text (~5:1 on --bg, AA)           */
+    --border:         #d0d7de;   /* hairlines / borders                          */
+    --accent-ink:     #0969da;   /* readable accent text/border on light (~5:1) */
+    color-scheme:     light;     /* native widgets (scrollbars, selects) go light */
+    /* Consoles (log viewer + raw-result <pre>) flip light too. */
+    --bg-code:        #f6f8fa;
+    --fg-code:        #1f2328;
+}
+
+/* Log-level colours readable on the light console (the dark-theme gold/red are
+   too light on white). Scoped to light + the viewer so the global button
+   accents are untouched. */
+:root[data-theme="light"] pre.viewer .lvl-warn  { color: #9a6700; }
+:root[data-theme="light"] pre.viewer .lvl-error { color: #cf222e; }
+
+/* Theme toggle — sits just left of the language selector. Matches the
+   lang-switcher chrome (not an action button); shared button-fx.css still adds
+   the hover/focus ring + press feedback. */
+.theme-toggle
+{
+    background: var(--bg);
+    color: var(--fg);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 0.35rem 0.55rem;
+    font-size: 0.95rem;
+    line-height: 1;
+    cursor: pointer;
+}
+.theme-toggle:hover { border-color: var(--accent-ink); }

@@ -11,15 +11,13 @@ import com.quaddan.iot.loxmq.miniserver.crypto.KeyAndSalt;
 import com.quaddan.iot.loxmq.miniserver.crypto.LoxoneCryptoService;
 import com.quaddan.iot.loxmq.miniserver.http.LoxoneJsonParser;
 import com.quaddan.iot.loxmq.miniserver.http.MiniserverHttpClient;
+import com.quaddan.iot.loxmq.miniserver.http.UrlPath;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
 
-import java.net.URLEncoder;
-import java.nio.charset.StandardCharsets;
 import java.time.Duration;
-import java.time.Instant;
-import java.util.Base64;
+import java.util.Locale;
 
 /**
  * Auth-side write surface for Miniserver users.
@@ -81,11 +79,6 @@ import java.util.Base64;
 @ApplicationScoped
 public class UserAuthService
 {
-    /** Operator audit trail. Audit messages here NEVER include the
-     *  password / hash / code itself — only the user uuid + name + op
-     *  name. */
-    private static final Logger AUDIT = Logger.getLogger( "audit" );
-
     private static final Logger LOG = Logger.getLogger( UserAuthService.class );
 
     /** Per-call budget. */
@@ -125,7 +118,7 @@ public class UserAuthService
      */
     public void updatePassword( String uuid, String newPassword )
     {
-        validateUuid( uuid );
+        AdminInput.requireUuid( uuid );
         requireNonBlankPassword( newPassword, "password" );
 
         UserDetail target = userService.getUser( uuid );
@@ -136,7 +129,7 @@ public class UserAuthService
         JsonNode ll   = adminClient.sendAndAwait( cmd, DEFAULT_TIMEOUT );
         AdminCommandResponses.requireOk( ll, "update password for " + uuid );
 
-        AUDIT.infof( "%s UPDATE_PWD %s/%s — OK", auditTs(), uuid, target.name() );
+        AuditLog.info( "%s UPDATE_PWD %s/%s — OK", AuditLog.now(), uuid, target.name() );
         LOG.infof( "Password updated for uuid=%s name=%s", uuid, target.name() );
     }
 
@@ -151,7 +144,7 @@ public class UserAuthService
      */
     public void updateVisuPassword( String uuid, String newVisuPassword )
     {
-        validateUuid( uuid );
+        AdminInput.requireUuid( uuid );
         requireNonBlankPassword( newVisuPassword, "visu-password" );
 
         UserDetail target = userService.getUser( uuid );
@@ -164,7 +157,7 @@ public class UserAuthService
         JsonNode ll   = adminClient.sendAndAwait( cmd, DEFAULT_TIMEOUT );
         AdminCommandResponses.requireOk( ll, "update visu-password for " + uuid );
 
-        AUDIT.infof( "%s UPDATE_VISU_PWD %s/%s — OK", auditTs(), uuid, target.name() );
+        AuditLog.info( "%s UPDATE_VISU_PWD %s/%s — OK", AuditLog.now(), uuid, target.name() );
         LOG.infof( "Visu password updated for uuid=%s name=%s", uuid, target.name() );
     }
 
@@ -181,7 +174,7 @@ public class UserAuthService
      */
     public void updateAccessCode( String uuid, String code )
     {
-        validateUuid( uuid );
+        AdminInput.requireUuid( uuid );
         if ( code == null || code.isBlank() )
         {
             throw new IllegalArgumentException( "Access code must be non-blank" );
@@ -201,13 +194,13 @@ public class UserAuthService
         UserDetail target = userService.getUser( uuid );
         // Access code on self is OK — same rationale as visu.
 
-        String   encoded = URLEncoder.encode( code, StandardCharsets.UTF_8 );
+        String   encoded = UrlPath.component( code );
         String   cmd     = "updateuseraccesscode/" + uuid + "/" + encoded;
         JsonNode ll      = adminClient.sendAndAwait( cmd, DEFAULT_TIMEOUT );
         AdminCommandResponses.requireOk( ll, "update access code for " + uuid );
 
-        AUDIT.infof( "%s UPDATE_ACCESS_CODE %s/%s — OK (length=%d)",
-                     auditTs(), uuid, target.name(), code.length() );
+        AuditLog.info( "%s UPDATE_ACCESS_CODE %s/%s — OK (length=%d)",
+                     AuditLog.now(), uuid, target.name(), code.length() );
         LOG.infof( "Access code updated for uuid=%s name=%s", uuid, target.name() );
     }
 
@@ -256,49 +249,14 @@ public class UserAuthService
 
     private void guardSelf( UserDetail target, String opLabel )
     {
-        if ( isBindingUser( target.name() ) )
+        if ( AdminInput.isOwnUser( config, target.name() ) )
         {
             String msg = "Refusing to change " + opLabel + " of user " + target.name()
                          + " — this is the binding's own login. Update "
                          + "loxone.miniserver.security.credentials.password in "
                          + "application.yaml first, then restart the binding.";
-            AUDIT.warnf( "%s REFUSE %s %s — self", auditTs(), opLabel.toUpperCase(), target.name() );
+            AuditLog.warn( "%s REFUSE %s %s — self", AuditLog.now(), opLabel.toUpperCase( Locale.ROOT ), target.name() );
             throw new IllegalArgumentException( msg );
-        }
-    }
-
-    private boolean isBindingUser( String userName )
-    {
-        if ( userName == null || userName.isBlank() )
-        { return false; }
-        String bindingName = decodeBase64(config.miniserver().security().credentials().user() );
-        return userName.equals( bindingName );
-    }
-
-    private static void validateUuid( String uuid )
-    {
-        if ( uuid == null || uuid.length() < 30 || uuid.length() > 50 )
-        {
-            throw new IllegalArgumentException( "UUID looks malformed: " + uuid );
-        }
-    }
-
-    private static String auditTs()
-    {
-        return Instant.now().toString();
-    }
-
-    private static String decodeBase64( String value )
-    {
-        if ( value == null || value.isBlank() )
-        { return ""; }
-        try
-        {
-            return new String( Base64.getDecoder().decode( value ), StandardCharsets.UTF_8 );
-        }
-        catch ( IllegalArgumentException notBase64 )
-        {
-            return value;
         }
     }
 }

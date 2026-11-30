@@ -55,6 +55,9 @@ loxone:
       credentials:
         user: ZmFrZV91c2Vy
         password: ZmFrZV9wYXNz
+    # No test may ask a server on the internet.
+    firmware-check:
+      automatic: false
 
   transport:
     # local TCP broker stub. `secure` left unset so the @WithDefault("true")

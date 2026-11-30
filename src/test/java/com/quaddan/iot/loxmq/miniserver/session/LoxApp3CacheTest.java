@@ -92,6 +92,28 @@ class LoxApp3CacheTest
     }
 
     @Test
+    @DisplayName( "isCached says whether a structure file is there — without reading it" )
+    void isCachedLooksAtTheFileOnly() throws IOException
+    {
+        assertThat( cache.isCached() ).isFalse();
+
+        cache.store( "{\"lastModified\":\"2026-05-19 00:00:00\"}", "2026-05-19 00:00:00" );
+        assertThat( cache.isCached() ).isTrue();
+
+        // A file that cannot be decoded is there all the same: load() gives
+        // nothing, isCached() does not open it.
+        // (the folder is asked from the cache: the constant of this class is not
+        // the one the running program was given — two class loaders, two values)
+        Path file = Path.of( cache.directoryPath() ).resolve( LoxApp3Cache.STRUCTURE_FILE );
+        java.nio.file.Files.write( file, new byte[]{ '{', ( byte ) 0xFF, ( byte ) 0xFE, '}' } );
+        assertThat( cache.load() ).isEmpty();
+        assertThat( cache.isCached() ).isTrue();
+
+        cache.clear();
+        assertThat( cache.isCached() ).isFalse();
+    }
+
+    @Test
     @DisplayName( "isHit returns false for null / blank lastModified (defensive)" )
     void blankInputIsMiss()
     {

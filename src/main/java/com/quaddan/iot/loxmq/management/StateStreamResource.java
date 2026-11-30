@@ -8,6 +8,7 @@ package com.quaddan.iot.loxmq.management;
 import com.quaddan.iot.loxmq.miniserver.session.SessionStateChangedEvent;
 import com.quaddan.iot.loxmq.transport.MqttConnectedEvent;
 import com.quaddan.iot.loxmq.transport.MqttDisconnectedEvent;
+import com.quaddan.iot.loxmq.util.logging.LogText;
 import io.smallrye.mutiny.Multi;
 import io.smallrye.mutiny.operators.multi.processors.BroadcastProcessor;
 import jakarta.enterprise.context.ApplicationScoped;
@@ -129,7 +130,7 @@ public class StateStreamResource
                 ev.at().toString(),
                 ev.previous().name(),
                 ev.current().name(),
-                ev.lastError() != null ? jsonString( ev.lastError() ) : "null" );
+                LiveStateText.jsonString( ev.lastError() ) );
         emit( payload );
     }
 
@@ -154,7 +155,7 @@ public class StateStreamResource
               {"type":"mqtt-disconnected","ts":"%s","source":"%s","reason":%s}""".formatted(
                 ev.at().toString(),
                 ev.source(),
-                jsonString( ev.reason() ) ) );
+                LiveStateText.jsonString( ev.reason() ) ) );
     }
 
     /**
@@ -188,42 +189,7 @@ public class StateStreamResource
         }
         catch ( RuntimeException e )
         {
-            LOG.warnf( "SSE broadcast failed: %s — payload=%s", e.getMessage(), payload );
+            LOG.warnf( "SSE broadcast failed: %s — payload=%s", LogText.reason( e ), payload );
         }
-    }
-
-    /** Minimal JSON string escaper — we control the inputs (state names,
-     *  error messages from the orchestrator) but {@code lastError} can
-     *  contain quotes / backslashes / newlines from miniserver replies.
-     *  Avoid pulling Jackson on a fire-and-forget hot path. */
-    private static String jsonString( String raw )
-    {
-        StringBuilder sb = new StringBuilder( raw.length() + 8 );
-        sb.append( '"' );
-        for ( int i = 0; i < raw.length(); i++ )
-        {
-            char c = raw.charAt( i );
-            switch ( c )
-            {
-                case '"' -> sb.append( "\\\"" );
-                case '\\' -> sb.append( "\\\\" );
-                case '\n' -> sb.append( "\\n" );
-                case '\r' -> sb.append( "\\r" );
-                case '\t' -> sb.append( "\\t" );
-                default ->
-                {
-                    if ( c < 0x20 )
-                    {
-                        sb.append( String.format( "\\u%04x", ( int ) c ) );
-                    }
-                    else
-                    {
-                        sb.append( c );
-                    }
-                }
-            }
-        }
-        sb.append( '"' );
-        return sb.toString();
     }
 }

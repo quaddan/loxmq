@@ -8,8 +8,10 @@ package com.quaddan.iot.loxmq.boot;
 import com.quaddan.iot.loxmq.transport.TransportLifecycle;
 import com.quaddan.iot.loxmq.config.LoxoneConfig;
 import com.quaddan.iot.loxmq.miniserver.bootstrap.BootstrapOrchestrator;
+import com.quaddan.iot.loxmq.miniserver.session.LoginRefusedException;
 import com.quaddan.iot.loxmq.miniserver.session.SessionOrchestrator;
 import com.quaddan.iot.loxmq.transport.MqttClient;
+import com.quaddan.iot.loxmq.util.logging.LogText;
 import io.quarkus.runtime.LaunchMode;
 import io.quarkus.runtime.Quarkus;
 import io.quarkus.runtime.StartupEvent;
@@ -48,9 +50,10 @@ import java.util.function.IntConsumer;
  * <ul>
  *   <li><b>MQTT fails</b> — bootstrap + session are skipped. The
  *       miniserver side can still be triggered manually
- *       ({@code POST /api/v1/bootstrap} + {@code /api/v1/connect}); state
- *       publishes will be dropped until {@code /api/v1/transport/connect}
- *       brings MQTT up.</li>
+ *       ({@code POST /api/v1/bootstrap} + {@code /api/v1/connect}). The
+ *       MQTT client keeps retrying by itself (automatic reconnect) and is
+ *       fully operational as soon as the broker answers; until then state
+ *       publishes are dropped.</li>
  *   <li><b>Bootstrap fails</b> — session is skipped (bootstrap supplies
  *       the miniserver public key + identity, both required for the WS
  *       handshake). Operator path:
@@ -74,11 +77,6 @@ import java.util.function.IntConsumer;
 public class BootAutoStarter
 {
     private static final Logger LOG = Logger.getLogger( BootAutoStarter.class );
-
-    /** MQTT step timeout — connect() is sync, this is just a sanity log
-     *  budget. The HiveMQ client carries its own connect timeout from
-     *  {@code loxone.transport.connection.connect-timeout}. */
-    private static final int SESSION_HANDSHAKE_TIMEOUT_SECONDS = 30;
 
     @Inject
     LoxoneConfig          config;
@@ -130,7 +128,9 @@ public class BootAutoStarter
         catch ( RuntimeException e )
         {
             LOG.warnf( e, "Boot 1/3 ✗ MQTT connect failed — aborting the chain. "
-                          + "Recover via POST /api/v1/transport/connect once the broker is reachable." );
+                          + "If the broker is only unreachable for now, the MQTT client keeps retrying "
+                          + "by itself and connects as soon as it answers; the Miniserver side then has "
+                          + "to be started with POST /api/v1/bootstrap + POST /api/v1/connect." );
             haltIfConfigured( haltOnFailure, "MQTT connect" );
             return;
         }
@@ -154,11 +154,30 @@ public class BootAutoStarter
         // SessionException extends RuntimeException — single catch.
         try
         {
-            session.connectAndWait( SESSION_HANDSHAKE_TIMEOUT_SECONDS );
+            // Wait a little longer than the session's own handshake deadline
+            // (loxone.miniserver.connection.ws.handshake-timeout): a handshake
+            // that hangs is then failed by the session itself, which also
+            // plans the retry — instead of being stopped for good from here.
+            session.connectAndWait( session.handshakeWaitSeconds() );
             LOG.info( "Boot 3/3 ✓ Miniserver session RUNNING — binding fully up" );
         }
         catch ( RuntimeException e )
         {
+            if ( LoginRefusedException.isIn( e ) )
+            {
+                // Not a reason to stop: restarted by the service manager,
+                // loxmq would send the same refused login again — every 45
+                // seconds with the systemd units — until the Miniserver
+                // blocks it — or, for a user that needs a login code, sends
+                // it one e-mail after the other. It stays up; the session
+                // spaces its own retries out or stops them, and the dashboard
+                // shows why it is not connected.
+                LOG.errorf( "Boot 3/3 ✗ %s — loxmq stays up: a restart would only repeat the refused login. "
+                            + "Correct what this line names (the credentials are LOXONE_MINISERVER_AUTH_USER / "
+                            + "LOXONE_MINISERVER_AUTH_PASSWORD), then restart loxmq.",
+                            LogText.reason( e ) );
+                return;
+            }
             LOG.warnf( e, "Boot 3/3 ✗ Session handshake failed. "
                           + "The miniserver reconnect scheduler will keep retrying (see loxone.miniserver.reconnect.*)." );
             haltIfConfigured( haltOnFailure, "Session handshake" );
@@ -184,26 +203,24 @@ public class BootAutoStarter
                         + "Use the management API to retry.", stepName );
             return;
         }
-        // Quarkus.asyncExit() in DEVELOPMENT mode only triggers a soft
-        // application stop; the dev-mode JVM keeps running so hot-reload
-        // can re-launch after the operator fixes the config. The port
-        // stays bound and `systemctl restart` semantics don't apply.
-        // Log clearly instead of misleading the operator.
+        // In DEVELOPMENT mode an exit makes no sense — the dev-mode JVM is
+        // there precisely to keep running while the configuration is being
+        // fixed, and no service manager would restart it. Nothing is stopped:
+        // say so clearly instead of announcing an exit that does not happen.
         LaunchMode mode = launchModeSupplier.get();
         if ( mode == LaunchMode.DEVELOPMENT )
         {
-            LOG.warnf( "halt-on-failure=true but running in DEV mode → JVM exit suppressed. "
-                       + "The Quarkus app has stopped after %s failure (offline retained published, "
-                       + "MQTT disconnected). The dev-mode JVM stays alive for hot-reload — fix the "
-                       + "config and dev mode will rebuild + relaunch. To test the real exit(1) "
-                       + "behaviour, run the packaged JAR: "
+            LOG.warnf( "halt-on-failure=true but running in DEV mode → no exit after the %s failure: "
+                       + "the application keeps running, so that you can fix the configuration (dev mode "
+                       + "reloads it) or retry from the web interface / the REST API. To see the real "
+                       + "exit(1) behaviour, run the packaged JAR: "
                        + "`mvn -DskipTests package && java -jar target/quarkus-app/quarkus-run.jar`",
                        stepName );
             return;
         }
         LOG.errorf( "halt-on-failure=true → exiting JVM with code 1 after %s failure. "
-                    + "systemd's Restart=on-failure will pick up; "
-                    + "fix the config before the StartLimitBurst gives up.",
+                    + "The service manager (systemd Restart=on-failure, Docker restart policy) "
+                    + "will start it again; if this repeats, check the configuration.",
                     stepName );
         shutdownTrigger.accept( 1 );
     }

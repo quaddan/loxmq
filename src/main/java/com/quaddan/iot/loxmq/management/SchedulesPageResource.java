@@ -45,7 +45,8 @@ import java.util.Map;
  * a {@code <select>} with human-friendly names (e.g.
  * {@code "Au bureau — 0"}) instead of a bare number input. Empty map
  * (LoxAPP3 not yet loaded) → template falls back to the number input
- * client-side ; the page itself still renders.
+ * client-side ; the page itself still renders. The JSON goes through
+ * {@link PageJson#forScript(String)} like the one of the other pages.
  */
 @Path( "/schedules" )
 @Produces( MediaType.TEXT_HTML )
@@ -88,6 +89,8 @@ public class SchedulesPageResource
             LOG.warnf( e, "Failed to serialise operating modes — falling back to empty map" );
             json = "{}";
         }
-        return Templates.schedules( json );
+        // The name of an operating mode must not be able to end the <script>
+        // element it is written into.
+        return Templates.schedules( PageJson.forScript( json ) );
     }
 }

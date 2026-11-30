@@ -100,7 +100,10 @@ final class MessageHelper
      */
     static byte[] getBytes( ByteBuffer message, int length ) throws BinaryStatesDecodingException
     {
-        if ( length > message.remaining() )
+        // A negative length is a corrupted unsigned 32-bit value read as a
+        // signed int — reject it here rather than let `new byte[length]`
+        // throw a NegativeArraySizeException.
+        if ( length < 0 || length > message.remaining() )
         {
             throw new BinaryStatesDecodingException(
                     "Trying to read " + length + " bytes but remaining only "

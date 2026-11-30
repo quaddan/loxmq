@@ -6,6 +6,8 @@
 package com.quaddan.iot.loxmq.miniserver.session;
 
 import com.quaddan.iot.loxmq.config.LoxoneConfig;
+import com.quaddan.iot.loxmq.util.AppThreads;
+import com.quaddan.iot.loxmq.util.logging.LogText;
 import io.quarkus.runtime.Shutdown;
 import io.quarkus.runtime.Startup;
 import jakarta.annotation.PostConstruct;
@@ -54,8 +56,9 @@ import java.util.concurrent.atomic.AtomicReference;
  *   <li>Session reaches RUNNING → {@code SessionOrchestrator.onStatusUpdateReply}
  *       calls {@link #scheduleNext(Runnable)} — schedules the FIRST refresh
  *       at {@code now + period}.</li>
- *   <li>Refresh succeeds → {@code SessionOrchestrator.onTokenRefreshReply}
- *       calls {@link #scheduleNext(Runnable)} again for the next cycle.</li>
+ *   <li>A refresh is sent → {@code SessionOrchestrator.refreshToken}
+ *       calls {@link #scheduleNext(Runnable)} again for the next cycle,
+ *       whether or not the reply ever arrives.</li>
  *   <li>Session disconnects / fails / is closed → {@link #cancel()}.</li>
  * </ul>
  */
@@ -75,12 +78,7 @@ public class TokenRefreshScheduler
     @PostConstruct
     void init()
     {
-        executor = Executors.newSingleThreadScheduledExecutor( r ->
-                                                               {
-                                                                   Thread t = new Thread( r, "loxone-token-refresh" );
-                                                                   t.setDaemon( true );
-                                                                   return t;
-                                                               } );
+        executor = Executors.newSingleThreadScheduledExecutor( AppThreads.daemon( "loxone-token-refresh" ) );
     }
 
     @Shutdown
@@ -136,12 +134,14 @@ public class TokenRefreshScheduler
 
     /**
      * Schedule a refresh after an explicit {@code delay}, cancelling any pending
-     * one (only a single refresh is ever in flight). Package-private seam used
+     * one (only a single refresh is ever in flight; {@code synchronized} with
+     * {@link #cancel()} so "cancel, then plan" cannot interleave with another
+     * caller and leave two timers behind). Package-private seam used
      * by {@link #scheduleNext(Runnable)} and exercised directly by tests, so the
      * executor mechanics (fire-once, replace, cancel, exception containment) can
      * be verified without waiting on the wall-clock {@code delay-time} anchor.
      */
-    Duration scheduleAfter( Duration delay, Runnable refresh )
+    synchronized Duration scheduleAfter( Duration delay, Runnable refresh )
     {
         cancel();
         nextRefreshAtRef.set( Instant.now().plus( delay ) );
@@ -153,7 +153,7 @@ public class TokenRefreshScheduler
                                                              }
                                                              catch ( RuntimeException e )
                                                              {
-                                                                 LOG.warnf( "Token refresh runnable threw: %s", e.getMessage() );
+                                                                 LOG.warnf( "Token refresh runnable threw: %s", LogText.reason( e ) );
                                                              }
                                                          }, delay.toMillis(), TimeUnit.MILLISECONDS );
         pendingRef.set( future );
@@ -161,7 +161,7 @@ public class TokenRefreshScheduler
     }
 
     /** Cancel the pending refresh, if any. Idempotent. */
-    public void cancel()
+    public synchronized void cancel()
     {
         nextRefreshAtRef.set( null );
         ScheduledFuture< ? > prev = pendingRef.getAndSet( null );

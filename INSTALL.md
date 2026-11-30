@@ -10,7 +10,7 @@ It covers **both** runtime forms (JVM fast-jar and native binary) and is
 the **source of truth for installation and deployment**. For adjacent
 topics it links out rather than repeats:
 
-- **[NATIVE.md](./NATIVE.md)** — the native-image build in depth and the GraalVM pitfalls already solved.
+- **[NATIVE.md](./NATIVE.md)** — building and testing the native program.
 - **[RUNBOOK.md](./RUNBOOK.md)** — day-2 operations and the incident playbook (once it is deployed and something is off).
 - **[service/README.md](./service/README.md)** — the shipped systemd units, in reference detail.
 - **[FAQ.md](./FAQ.md)** — short question-and-answer entries.
@@ -37,9 +37,10 @@ Full build-from-source walkthrough:
 
 **The fastest route, and the recommended one on a `linux/amd64` host:** skip the
 build entirely and run the native binary published with every release. No clone,
-no JDK / Maven / GraalVM — just a reachable Miniserver + MQTT v5 broker (the
-runtime prerequisites in §1). **No TLS certificate is required** — it runs fine
-over plain HTTP (see **B** below).
+no build tools — just a reachable Miniserver + MQTT v5 broker (the
+runtime prerequisites in §1). **No certificate from an authority is required** —
+it runs fine over plain HTTP, with a self-signed certificate file that one
+command creates (see **B** below).
 
 ### A. Download and verify
 
@@ -47,7 +48,7 @@ Every version tag publishes ready-to-run assets on its **GitHub Release**
 (`https://github.com/quaddan/loxmq/releases`). Grab them and check the checksums:
 
 ```bash
-V=1.2.0                                         # the release you want
+V=1.3.0                                         # the release you want
 base="https://github.com/quaddan/loxmq/releases/download/v$V"
 curl -fLO "$base/loxmq-$V-linux-amd64"          # native binary, prod profile baked in
 curl -fLO "$base/env.example"                   # configuration template
@@ -80,27 +81,49 @@ LOXONE_TRANSPORT_SECURITY_CREDENTIALS_USER=…
 LOXONE_TRANSPORT_SECURITY_CREDENTIALS_PASSWORD=…
 ```
 
-**TLS is optional — LoxMQ runs fine over plain HTTP** (the intended posture on a
-trusted LAN / VPN; there is no app-level auth — see ARCHITECTURE.md). The prod
-profile *by default* serves **HTTPS on 8443** and redirects bare HTTP to it, so
-out of the box it expects a certificate. To run **HTTP-only, with no certificate
-at all**, override the two prod TLS settings:
+**The program needs a certificate file to start — even for plain HTTP.** At
+start-up it reads `fullchain.pem` and `privkey.pem` in the certificate
+directory (`LOXONE_CERT_DIR`, default `/opt/loxmq/certs`). If one of them is
+missing or unreadable, it stops with *"cannot read the key/certificate files"*.
+You do not need a certificate from an authority: a self-signed pair is enough.
 
-```properties
-QUARKUS_HTTP_INSECURE_REQUESTS=enabled    # serve HTTP on 8080, no HTTPS redirect
-QUARKUS_HTTP_TLS_CONFIGURATION_NAME=      # empty → no HTTPS listener, no cert needed
+```bash
+mkdir -p certs
+openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj "/CN=$(hostname)" \
+        -keyout certs/privkey.pem -out certs/fullchain.pem
 ```
 
-LoxMQ then listens on **http://&lt;host&gt;:8080/** only — nothing else is needed.
+Then tell loxmq where the pair is, in your env file:
 
-To serve **HTTPS** instead, leave those two unset and drop a `fullchain.pem` +
-`privkey.pem` pair into the certificate directory (`LOXONE_CERT_DIR`, default
-`/opt/loxmq/certs`) — see **§7.3**; a self-signed pair is fine for a first run.
+```properties
+# The folder created above (relative to the folder you start loxmq from)
+LOXONE_CERT_DIR=./certs
+```
+
+With that, loxmq serves **HTTPS on 8443** and redirects plain HTTP to it. **To
+use plain HTTP instead** — the intended posture on a trusted LAN / VPN (there is
+no login — see [SECURITY.md](./SECURITY.md)) — add these two lines:
+
+```properties
+# Serve HTTP on 8080, without redirecting to HTTPS
+QUARKUS_HTTP_INSECURE_REQUESTS=enabled
+# Left empty: the HTTPS port is not opened
+QUARKUS_HTTP_TLS_CONFIGURATION_NAME=
+```
+
+LoxMQ then listens on **http://&lt;host&gt;:8080/** only.
+
+> **Write comments on their own lines.** When the file is read by systemd
+> (`/etc/loxmq/env`), everything after `=` is the value — a `#` and what
+> follows included.
+
+For a real certificate, and for the owner and permissions the service needs,
+see **§7.3**.
 
 ### C. Run — or install as a service
 
-For a one-off foreground run, load the env file and launch (include the two
-HTTP-only overrides from **B** in that file if you are not using TLS):
+For a one-off foreground run, load the env file and launch (with the lines
+from **B** in it):
 
 ```bash
 set -a ; . ./env ; set +a                       # your filled-in copy of env.example
@@ -116,6 +139,11 @@ are identical.
 Then **verify it is running** with §6. Day-2 operations live in
 [RUNBOOK.md](./RUNBOOK.md).
 
+> **Updating an installation that already runs as a service?** Install the
+> new program **and the service file that comes with it** — the one of
+> 1.3.0 is required. See
+> [service/README.md §8](./service/README.md#8-updating-to-a-new-version).
+
 > **Prefer to build from source** (or need ARM)? Continue with the numbered
 > walkthrough below.
 
@@ -123,21 +151,25 @@ Then **verify it is running** with §6. Day-2 operations live in
 
 ## 1. Prerequisites
 
-| Tool       | Version    | Needed for                                                                                                            |
-|------------|------------|-----------------------------------------------------------------------------------------------------------------------|
-| **JDK**    | **25 LTS** | Build + JVM run. The build is pinned to `--release=25`; the host JDK may be newer.                                     |
-| **Maven**  | **3.9+**   | Build, tests, packaging. (Use the bundled `./mvnw` wrapper — no separate install needed.)                              |
-| **Docker** | any recent | *Optional* — only for the native build (delegated to a Mandrel container) and the integration tests. Rootless is fine. |
+| Tool                       | Needed for                                                                                                   |
+|----------------------------|--------------------------------------------------------------------------------------------------------------|
+| **Java development kit**   | Building and running the Java version. The required version is declared in `pom.xml`; the build stops with a clear message if yours does not fit. |
+| **`./mvnw`** (in the repo) | Building, testing, packaging. It downloads the right build tool by itself — nothing to install.              |
+| **Docker**                 | *Optional* — only for building the native program (done inside a container) and for the integration tests.   |
 
 At **runtime** (not at build time) you also need:
 
 - A reachable **Loxone Miniserver** and a user account on it — with the
   App + Op-Modes + User-Management permissions if you intend to use the
-  admin surface.
-- A reachable **MQTT v5 broker**. loxmq speaks MQTT **v5 only** (HiveMQ
-  client, no downgrade to 3.1.1) — a v3-only broker will refuse or drop
-  the connection. **[FlashMQ](https://www.flashmq.org/)** is the reference
-  broker; Mosquitto, HiveMQ and EMQX also work with MQTT v5 enabled.
+  admin surface. The account must log in with its password alone: no
+  Multi-Factor Authentication (a Miniserver in version 17.2 or later can
+  require it for a user or for a group), and no pending password change.
+  loxmq runs unattended and can neither enter a login code nor choose a new
+  password.
+- A reachable **MQTT v5 broker**. loxmq speaks MQTT **v5 only** — a broker
+  limited to older MQTT versions will refuse or drop the connection.
+  **[FlashMQ](https://www.flashmq.org/)** is the reference broker; Mosquitto,
+  HiveMQ and EMQX also work with MQTT v5 enabled.
 
 The build itself is **hermetic**: no environment variable, no network call
 to your Miniserver or broker.
@@ -173,7 +205,7 @@ All four credentials are **Base64-encoded** and decoded once at startup
 | `LOXONE_TRANSPORT_SECURITY_CREDENTIALS_PASSWORD` | MQTT password (Base64)       | broker password                        |
 | `MINISERVER_HOST` / `MINISERVER_PORT`            | host / port                  | override the neutral YAML defaults     |
 | `MQTT_BROKER_HOST` / `MQTT_BROKER_PORT`          | host / port                  | override the neutral YAML defaults     |
-| `QUARKUS_PROFILE`                                | active profile               | `dev` / `staging` / `prod` (optional)  |
+| `QUARKUS_PROFILE`                                | active profile               | `dev` / `staging` / `prod` (optional; Java version — see 3.2) |
 
 For a **dev-mode** run, load it into your shell first: `source .env`. In
 production the same keys live in `/etc/loxmq/env` (see [§7](#7-deploy-to-production)).
@@ -186,13 +218,17 @@ production the same keys live in `/etc/loxmq/env` (see [§7](#7-deploy-to-produc
 | Profile   | Activation                      | Behaviour                                                          |
 |-----------|---------------------------------|-------------------------------------------------------------------|
 | `dev`     | `./mvnw quarkus:dev` (implicit) | plain HTTP on `:8080`, verbose logs, Swagger UI open, live-reload |
-| `staging` | `-Dquarkus.profile=staging`     | HTTPS on `:8443` (wildcard cert), JSON logs, Swagger UI open       |
-| `prod`    | `-Dquarkus.profile=prod`        | HTTPS only on `:8443`, HTTP→HTTPS redirect, JSON logs, Swagger UI open |
+| `staging` | `-Dquarkus.profile=staging`     | HTTPS on `:8443`, plain `:8080` redirects to it, Swagger UI open  |
+| `prod`    | `-Dquarkus.profile=prod`        | the same as `staging`, with its own app id and name               |
 | `test`    | auto (`./mvnw test`)            | Mosquitto mock + fake Miniserver                                  |
 
 > `staging` and `prod` expect TLS certificates under `/opt/loxmq/certs/`
 > (see [§7.3](#73-tls-certificates)), which only exist on a deployment
 > host. For any **local** run, use `-Dquarkus.profile=dev`.
+
+> **The profile is chosen at start for the Java version only.** A native
+> program keeps the settings of the profile it was **built** with (§5.1),
+> whatever is given at start; the published binary is built with `prod`.
 
 ### 3.3 Essential configuration knobs
 
@@ -212,9 +248,10 @@ or by `-Dkey=value` on the command line.
 | `loxone.transport.topics.root`         | `iot/loxmq`              | —                            | MQTT topic root (`<root>/<app.id>/…`)                            |
 | `loxone.transport.topics.qos`          | `2`                      | —                            | MQTT QoS for published states                                    |
 | `loxone.boot.auto-start`               | `true`                   | `LOXONE_BOOT_AUTO_START`     | chain bootstrap → connect → transport at boot                    |
-| `loxone.miniserver.ws.keepalive-max-missed`                | `3`     | — | missed keepalive replies before the watchdog declares the link dead |
-| `loxone.miniserver.reconnect.out-of-service.initial-delay` | `PT30S` | — | wait after a Miniserver reboot / out-of-service (close-code `4009`) before the first retry |
-| `loxone.miniserver.reconnect.out-of-service.retry-interval`| `PT15S` | — | `OUT_OF_SERVICE` retry cadence until the Miniserver comes back |
+| `loxone.miniserver.connection.ws.lost-after-silence`       | `PT10S` | — | nothing received from the Miniserver for this long (power cut, cable) ⇒ the connection is ended and rebuilt |
+| `loxone.miniserver.reconnect.out-of-service.initial-delay` | `PT30S` | — | wait after a Miniserver reboot or firmware update before the first retry |
+| `loxone.miniserver.reconnect.out-of-service.retry-interval`| `PT15S` | — | gap between the following retries, until the Miniserver comes back |
+| `loxone.miniserver.reconnect.max-delay`                    | `PT30S` | — | where the pause between two reconnection attempts stops growing, after any other loss |
 | `loxone.transport.security.inbound-queue-capacity`         | `256`   | — | bounded inbound-command dispatch queue; overflow → `DROP-QUEUE-FULL` + metric |
 | `quarkus.http.port` / `.ssl-port`      | `8080` / `8443`          | —                            | plain HTTP (dev) / HTTPS (staging, prod)                         |
 
@@ -258,8 +295,8 @@ before switching to the native binary; in production it is launched by the
 
 ## 5. Build and run — native binary
 
-The native binary is the **reference production artifact**: ~50 ms startup,
-~50–80 MB RSS, fully standalone (no JVM required).
+The native binary is the **reference production artifact**: it starts in less
+than a second, uses ~50–80 MB RSS and is fully standalone (no JVM required).
 
 > **Don't want to build it?** On `linux/amd64` you don't have to — the
 > [**Quick install**](#quick-install--prebuilt-native-binary) at the top
@@ -269,14 +306,14 @@ The native binary is the **reference production artifact**: ~50 ms startup,
 ### 5.1 Build the native image
 
 ```bash
-# Built via a Mandrel container — no local GraalVM install needed.
+# Built inside a container — nothing else to install.
 # ~3 min on a warm cache, ~10 min cold.
 ./mvnw package -Pnative -Dquarkus.profile=dev \
             -Dquarkus.native.container-build=true -DskipTests
 ```
 
-Binary: `target/loxmq-1.2.0-runner` (~88 MB). See **[NATIVE.md](./NATIVE.md)**
-for the build internals and GraalVM caveats.
+Binary: `target/loxmq-1.3.0-runner` (~94 MB). See **[NATIVE.md](./NATIVE.md)**
+for details.
 
 > For a **production** image, build with `-Dquarkus.profile=prod` so the
 > HTTPS/TLS wiring is baked in (build-time config). The `dev` profile above
@@ -287,10 +324,10 @@ for the build internals and GraalVM caveats.
 
 ```bash
 # Launch directly (no JVM):
-./target/loxmq-1.2.0-runner -Dquarkus.profile=dev
+./target/loxmq-1.3.0-runner -Dquarkus.profile=dev
 
 # Smoke test without contacting a real Miniserver (no auto bootstrap):
-./target/loxmq-1.2.0-runner -Dquarkus.profile=dev -Dloxone.boot.auto-start=false
+./target/loxmq-1.3.0-runner -Dquarkus.profile=dev -Dloxone.boot.auto-start=false
 ```
 
 Environment variables (`source .env`) and `-D…` properties are honoured
@@ -418,7 +455,7 @@ sudo chown root:loxmq /etc/loxmq/env && sudo chmod 0640 /etc/loxmq/env
 
 ```bash
 # Native binary, built with the prod profile (§5.1 with -Dquarkus.profile=prod):
-sudo install -o loxmq -g loxmq -m 0755 target/loxmq-1.2.0-runner /opt/loxmq/loxmq
+sudo install -o loxmq -g loxmq -m 0755 target/loxmq-1.3.0-runner /opt/loxmq/loxmq
 
 # systemd unit (native shown; use loxmq-jvm.service for the fast-jar):
 sudo cp service/loxmq-native.service /etc/systemd/system/
@@ -427,8 +464,10 @@ sudo systemctl enable --now loxmq-native.service
 ```
 
 The unit pins `ExecStart=/opt/loxmq/loxmq`, `User=loxmq`,
-`Restart=on-failure` (`RestartSec=45s`) and a crash-loop guard
-(`StartLimitBurst=3` / `StartLimitIntervalSec=300`). It binds `:8443`;
+`Restart=on-failure` (`RestartSec=45s`) with no start limit: if loxmq cannot
+start — for example because the Miniserver or the broker is not reachable yet
+after a power cut — systemd tries again every 45 seconds until it works. It
+binds `:8443`;
 port `:8080` redirects to it. To bind privileged `:443` instead, uncomment
 `AmbientCapabilities=CAP_NET_BIND_SERVICE` in the unit.
 
@@ -453,7 +492,7 @@ broker is connected (~1 s on native). If it stays `DOWN`, jump to
 
 §7 deploys the binary under `systemd` — the maintained production posture.
 **This section is the alternative for users who just want to run loxmq with
-Docker, with no Java/Maven/GraalVM toolchain.** Pre-built images are pulled
+Docker, with no build tools.** Pre-built images are pulled
 from Docker Hub; you only configure `.env`, drop your TLS cert in `./certs`,
 and read the logs.
 
@@ -467,8 +506,8 @@ Images live on Docker Hub at
 
 | Tag        | Contents                       | Architectures          | Use when                                       |
 |------------|--------------------------------|------------------------|------------------------------------------------|
-| `:native`  | GraalVM native binary (~175 MB)| `linux/amd64` only     | x86-64 server / NAS — smallest, instant start  |
-| `:jvm`     | Temurin 25 fast-jar (~360 MB)  | `linux/amd64`, `arm64` | ARM hosts (Raspberry Pi, ARM NAS, Apple silicon)|
+| `:native`  | native program (~175 MB)       | `linux/amd64` only     | x86-64 server / NAS — smallest, instant start  |
+| `:jvm`     | Java version (~360 MB)         | `linux/amd64`, `arm64` | ARM hosts (Raspberry Pi, ARM NAS, Apple silicon)|
 | `:latest`  | same as `:jvm` (multi-arch)    | `linux/amd64`, `arm64` | "runs anywhere"                                |
 
 > **On ARM, use `:jvm`** (set `LOXMQ_TAG=jvm` in `.env`). The amd64-only
@@ -522,10 +561,10 @@ and the broker is connected. If it stays `DOWN`, see §9 and
 | Symptom                                                  | First thing to check                                                                          |
 |----------------------------------------------------------|-----------------------------------------------------------------------------------------------|
 | `Port 8080 seems to be in use by another process`        | another instance is running — find and stop the PID.                                          |
-| `Bootstrap failed — HTTP connect timed out`              | is `MINISERVER_HOST` / `MINISERVER_PORT` reachable from the host?                             |
+| `Boot 2/3 ✗ Bootstrap failed`, then `HTTP connect timed out` | is `MINISERVER_HOST` / `MINISERVER_PORT` reachable from the host?                         |
 | `MQTT … CONNACK contained an Error Code: NOT_AUTHORIZED` | Base64 broker credentials correct, and the user exists on the broker side?                    |
 | Readiness stuck `DOWN`                                   | inspect `/api/v1/state`: is `session.state` reaching `RUNNING` and `broker.connected` `true`? |
-| `… profile 'prod' … different from runtime`              | native image built with the wrong profile — rebuild with `-Dquarkus.profile=prod`.            |
+| `The profile 'prod' used to build the native image is different from the runtime profile '…'` | the profile given at start is not the one the native program was built with; it keeps the settings of the latter. Give that one, or rebuild with the profile you want (§5.1). |
 
 For anything deeper, see **[RUNBOOK.md](./RUNBOOK.md)** (incident playbook by
 symptom) and **[FAQ.md](./FAQ.md)**.

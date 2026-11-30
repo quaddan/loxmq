@@ -6,8 +6,6 @@
 package com.quaddan.iot.loxmq.management;
 
 import com.quaddan.iot.loxmq.miniserver.admin.AddNfcTagRequest;
-import com.quaddan.iot.loxmq.miniserver.admin.AdminCommandException;
-import com.quaddan.iot.loxmq.miniserver.admin.AdminCommandTimeoutException;
 import com.quaddan.iot.loxmq.miniserver.admin.CreatedGroup;
 import com.quaddan.iot.loxmq.miniserver.admin.CreatedUser;
 import com.quaddan.iot.loxmq.miniserver.admin.EditGroupRequest;
@@ -518,34 +516,6 @@ public class UsersResource
      *  to keep the error-mapping logic in one place. */
     private static Response safe( java.util.function.Supplier< Response > body )
     {
-        try
-        {
-            return body.get();
-        }
-        catch ( IllegalArgumentException e )
-        {
-            return error( Response.Status.BAD_REQUEST, "invalid-input", e.getMessage() );
-        }
-        catch ( IllegalStateException e )
-        {
-            return error( Response.Status.SERVICE_UNAVAILABLE, "session-not-running", e.getMessage() );
-        }
-        catch ( AdminCommandTimeoutException e )
-        {
-            return error( Response.Status.GATEWAY_TIMEOUT, "miniserver-timeout", e.getMessage() );
-        }
-        catch ( AdminCommandException e )
-        {
-            return error( Response.Status.BAD_GATEWAY, "miniserver-error", e.getMessage() );
-        }
-    }
-
-    private static Response error( Response.Status status, String code, String message )
-    {
-        return Response.status( status )
-                       .entity( Map.of( "status", "error",
-                                        "code", code,
-                                        "message", message == null ? "" : message ) )
-                       .build();
+        return AdminCalls.answer( body );
     }
 }

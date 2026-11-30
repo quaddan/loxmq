@@ -1,9 +1,10 @@
 # ============================================================================
 # PROD profile.
 #
-# Activated by `-Dquarkus.profile=prod`. Stricter than staging:
-# - Swagger UI off (operators access it on staging or via SSH tunnel if needed)
+# Activated by `-Dquarkus.profile=prod` (Java version), or by building the
+# native program with it. Same behaviour as staging, with its own app id:
 # - Insecure HTTP listener redirects to HTTPS
+# - Swagger UI on (enabled on operator request — see below)
 # - DEBUG logs disabled
 #
 # Properties grouped by prefix: quarkus.* → loxone.*

@@ -15,6 +15,7 @@ import com.quaddan.iot.loxmq.miniserver.http.MiniserverHttpClient;
 import com.quaddan.iot.loxmq.miniserver.identity.MiniserverIdentity;
 import com.quaddan.iot.loxmq.miniserver.identity.MiniserverVersion;
 import com.quaddan.iot.loxmq.miniserver.state.MiniserverState;
+import com.quaddan.iot.loxmq.util.logging.LogText;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
@@ -104,15 +105,16 @@ public class BootstrapOrchestrator
         }
         catch ( BootstrapException e )
         {
-            tracker.markFailed( e.getMessage() );
-            LOG.warnf( "Bootstrap → FAILED: %s", e.getMessage() );
+            tracker.markFailed( LogText.reason( e ) );
+            LOG.warnf( "Bootstrap → FAILED: %s", LogText.reason( e ) );
             throw e;
         }
         catch ( RuntimeException e )
         {
-            tracker.markFailed( e.getClass().getSimpleName() + ": " + e.getMessage() );
+            // toString(): the class and, when there is one, the message.
+            tracker.markFailed( e.toString() );
             LOG.warnf( e, "Bootstrap → FAILED (unexpected)" );
-            throw new BootstrapException( "Unexpected failure during bootstrap: " + e.getMessage(), e );
+            throw new BootstrapException( "Unexpected failure during bootstrap: " + LogText.reason( e ), e );
         }
     }
 
@@ -130,7 +132,7 @@ public class BootstrapOrchestrator
         catch ( InvalidLoxoneResponseException e )
         {
             throw new BootstrapException(
-                    "Step 1 (jdev/cfg/apiKey): HTTP call failed — " + e.getMessage(), e );
+                    "Step 1 (jdev/cfg/apiKey): HTTP call failed — " + LogText.reason( e ), e );
         }
 
         CfgApiValue value;
@@ -146,7 +148,7 @@ public class BootstrapOrchestrator
         catch ( InvalidLoxoneResponseException e )
         {
             throw new BootstrapException(
-                    "Step 1 (jdev/cfg/apiKey): unexpected response shape — " + e.getMessage(), e );
+                    "Step 1 (jdev/cfg/apiKey): unexpected response shape — " + LogText.reason( e ), e );
         }
 
         // Translate the raw parsed value into a strongly-typed MiniserverIdentity.
@@ -187,7 +189,7 @@ public class BootstrapOrchestrator
         catch ( InvalidLoxoneResponseException e )
         {
             throw new BootstrapException(
-                    "Step 2 (jdev/sys/getPublicKey): HTTP call failed — " + e.getMessage(), e );
+                    "Step 2 (jdev/sys/getPublicKey): HTTP call failed — " + LogText.reason( e ), e );
         }
 
         String base64Der;
@@ -203,7 +205,7 @@ public class BootstrapOrchestrator
         catch ( InvalidLoxoneResponseException e )
         {
             throw new BootstrapException(
-                    "Step 2 (jdev/sys/getPublicKey): unexpected response shape — " + e.getMessage(), e );
+                    "Step 2 (jdev/sys/getPublicKey): unexpected response shape — " + LogText.reason( e ), e );
         }
 
         try
@@ -213,7 +215,7 @@ public class BootstrapOrchestrator
         catch ( LoxoneCryptoException e )
         {
             throw new BootstrapException(
-                    "Step 2 (jdev/sys/getPublicKey): key parse failed — " + e.getMessage(), e );
+                    "Step 2 (jdev/sys/getPublicKey): key parse failed — " + LogText.reason( e ), e );
         }
     }
 }

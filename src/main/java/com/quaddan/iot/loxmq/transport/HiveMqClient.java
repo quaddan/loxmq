@@ -6,6 +6,7 @@
 package com.quaddan.iot.loxmq.transport;
 
 import com.hivemq.client.mqtt.MqttClientSslConfig;
+import com.hivemq.client.mqtt.MqttClientState;
 import com.hivemq.client.mqtt.datatypes.MqttQos;
 import com.hivemq.client.mqtt.lifecycle.MqttClientConnectedContext;
 import com.hivemq.client.mqtt.lifecycle.MqttClientDisconnectedContext;
@@ -16,6 +17,7 @@ import com.hivemq.client.mqtt.mqtt5.message.disconnect.Mqtt5DisconnectReasonCode
 import com.quaddan.iot.loxmq.miniserver.session.JdkMiniserverWebSocket;
 import com.quaddan.iot.loxmq.config.LoxoneConfig;
 import com.quaddan.iot.loxmq.transport.connection.TransportConnectionResolver;
+import com.quaddan.iot.loxmq.util.logging.LogText;
 import io.quarkus.arc.DefaultBean;
 import jakarta.annotation.PostConstruct;
 import jakarta.enterprise.context.ApplicationScoped;
@@ -83,11 +85,20 @@ public class HiveMqClient implements MqttClient
 
     private Mqtt5AsyncClient client;
 
-    /** True between a successful {@link #connect()} and the next clean
-     *  shutdown. The HiveMQ {@code isConnected()} flips back and forth on
-     *  reconnect blips — we expose our own flag for "the binding believes
-     *  the transport is up", which is more stable. */
-    private final AtomicBoolean operatorAlive = new AtomicBoolean( false );
+    /** What the application WANTS: {@code true} from the moment a connection
+     *  is requested ({@link #connect()}) until {@link #disconnect()}. It is
+     *  NOT "the link is up" — that is {@link #isConnected()}.
+     *
+     *  <p>Why it is set when the connection is requested, not when it
+     *  succeeds: with automatic reconnect, a first attempt that fails does
+     *  not end the story — the HiveMQ client keeps retrying on its own and
+     *  the CONNACK can arrive minutes later, long after {@link #connect()}
+     *  gave up waiting. That late connection must be a fully working one
+     *  (status published, subscriptions made, publishes accepted). Setting
+     *  the flag only after a successful {@code connect()} left such a
+     *  connection subscribed to the command topics but refusing every
+     *  publish, with no way out but a restart. */
+    private final AtomicBoolean wanted = new AtomicBoolean( false );
 
     /** Instant the MQTT connection state last changed (connect OR disconnect) —
      *  surfaced as the MQTT "depuis" timestamp on the dashboard, mirroring the
@@ -95,7 +106,35 @@ public class HiveMqClient implements MqttClient
      *  {@code null} until the first one. */
     private final AtomicReference< Instant > stateChangedAtRef = new AtomicReference<>();
 
+    /** Why the client could not be built from the settings (credentials
+     *  that are not Base64, WebSocket without a path…); {@code null} when it
+     *  was built. */
+    private volatile String configurationProblem;
+
+    /**
+     * Builds the client. Settings that cannot be used do not make the
+     * creation of this bean fail: a bean that cannot be created fails on
+     * <em>every</em> call — {@link #isConnected()} included, which the
+     * dashboard, {@code /api/v1/state} and the health check all ask. The
+     * operator would lose the very pages that show what is wrong. The
+     * problem is kept, logged once, and given by {@link #connect()}.
+     */
     @PostConstruct
+    void init()
+    {
+        try
+        {
+            buildClient();
+        }
+        catch ( RuntimeException e )
+        {
+            client               = null;
+            configurationProblem = LogText.reason( e );
+            LOG.errorf( "MQTT client not usable — %s. Nothing can be published until the settings are corrected "
+                        + "and loxmq restarted.", configurationProblem );
+        }
+    }
+
     void buildClient()
     {
         String host     = config.transport().connection().host();
@@ -194,11 +233,32 @@ public class HiveMqClient implements MqttClient
     @Override
     public synchronized void connect()
     {
-        if ( operatorAlive.get() )
+        if ( client == null )
         {
+            throw new TransportException( "MQTT client not usable — " + configurationProblem );
+        }
+        MqttClientState state = client.getState();
+        if ( state.isConnected() )
+        {
+            wanted.set( true );
             LOG.debug( "MQTT connect requested but already connected — no-op" );
             return;
         }
+        if ( state != MqttClientState.DISCONNECTED )
+        {
+            // CONNECTING, CONNECTING_RECONNECT or DISCONNECTED_RECONNECT: an
+            // attempt is running, or the automatic reconnect has one queued.
+            // A second CONNECT would be refused by the client — and there is
+            // nothing to do anyway: it will connect as soon as the broker
+            // answers.
+            wanted.set( true );
+            throw new TransportException( "MQTT connection already in progress (" + state
+                                          + ") — the client keeps retrying by itself" );
+        }
+
+        // From here on the connection is wanted, even if this call times out
+        // (see the field javadoc).
+        wanted.set( true );
 
         long timeoutSec = config.transport().connection().connectTimeout().toSeconds();
         LOG.infof( "Connecting to MQTT broker (timeout=%ds)...", ( Long ) timeoutSec );
@@ -219,36 +279,71 @@ public class HiveMqClient implements MqttClient
                                        .applyRestrictions();
 
             connectBuilder.send().get( timeoutSec, TimeUnit.SECONDS );
-            operatorAlive.set( true );
             LOG.info( "CONNACK received — MQTT session up" );
-
-            // Online presence message — fire as soon as we have a session.
-            // The auto-reconnect listener will redo this on every subsequent
-            // CONNACK (onConnected).
-            publishOnlineStatus();
+            // The "online" status and the MqttConnectedEvent are handled by
+            // onConnected(), which runs on EVERY CONNACK — this first one and
+            // each reconnection.
         }
         catch ( TimeoutException e )
         {
-            throw new TransportException( "MQTT connect timed out after " + timeoutSec + "s", e );
+            failOrKeepTrying( "MQTT connect timed out after " + timeoutSec + "s", e );
         }
         catch ( InterruptedException e )
         {
             Thread.currentThread().interrupt();
-            throw new TransportException( "MQTT connect interrupted", e );
+            failOrKeepTrying( "MQTT connect interrupted", e );
         }
         catch ( ExecutionException | CompletionException e )
         {
             Throwable cause = e.getCause() != null ? e.getCause() : e;
-            throw new TransportException( "MQTT connect failed: " + cause.getMessage(), cause );
+            failOrKeepTrying( "MQTT connect failed: " + LogText.reason( cause ), cause );
         }
+    }
+
+    /**
+     * {@link #connect()} did not get its CONNACK. Decide what that means from
+     * the state the client is in now:
+     * <ul>
+     *   <li>connected after all (just past the deadline) → not a failure;</li>
+     *   <li>{@code DISCONNECTED} → nobody is trying any more: the request is
+     *       dropped, a later {@code connect()} starts afresh;</li>
+     *   <li>anything else → the automatic reconnect is at work: the request
+     *       stays alive and {@link #onConnected} will complete it. The caller
+     *       is still told that the connection is not up yet.</li>
+     * </ul>
+     */
+    private void failOrKeepTrying( String message, Throwable cause )
+    {
+        MqttClientState state = client.getState();
+        if ( state.isConnected() )
+        {
+            return;
+        }
+        if ( state == MqttClientState.DISCONNECTED )
+        {
+            wanted.set( false );
+            throw new TransportException( message, cause );
+        }
+        throw new TransportException( message + " — still retrying in the background", cause );
     }
 
     @Override
     public synchronized void disconnect()
     {
-        if ( !operatorAlive.compareAndSet( true, false ) )
+        if ( !wanted.compareAndSet( true, false ) )
         {
-            LOG.debug( "MQTT disconnect requested but not connected — no-op" );
+            LOG.debug( "MQTT disconnect requested but no connection was requested — no-op" );
+            return;
+        }
+        if ( !client.getState().isConnected() )
+        {
+            // Not connected right now: the broker was never reached, or the
+            // client is waiting to reconnect. There is nobody to say goodbye
+            // to, and the client refuses a DISCONNECT in that state. With
+            // `wanted` now false, onDisconnected() stops the automatic
+            // reconnect at its next attempt, and onConnected() closes a
+            // connection that would still come up.
+            LOG.info( "MQTT disconnect requested while not connected — pending reconnection cancelled" );
             return;
         }
         LOG.info( "Disconnecting from MQTT broker..." );
@@ -259,7 +354,7 @@ public class HiveMqClient implements MqttClient
             // a clean DISCONNECT — so we publish it explicitly first.
             //
             // CAREFUL: do NOT route through our publish() helper. The helper
-            // checks isConnected() which now returns false (operatorAlive is
+            // checks isConnected() which now returns false (`wanted` is
             // false since the compareAndSet above), so the publish would be
             // silently dropped — and the broker would end up keeping "online"
             // retained forever after a clean shutdown. Use the HiveMQ async
@@ -294,7 +389,7 @@ public class HiveMqClient implements MqttClient
                     // the next connect's CONNACK refreshes it. Acceptable
                     // trade-off vs. blocking shutdown.
                     LOG.warnf( "Could not publish offline status before disconnect: %s — status may stay retained as 'online' until next connect",
-                               e.getMessage() );
+                               LogText.reason( e ) );
                 }
             }
             // sessionExpiryInterval(0) explicit here: forces the broker
@@ -316,21 +411,21 @@ public class HiveMqClient implements MqttClient
         catch ( InterruptedException e )
         {
             Thread.currentThread().interrupt();
-            LOG.warnf( "MQTT disconnect interrupted: %s", e.getMessage() );
+            LOG.warnf( "MQTT disconnect interrupted: %s", LogText.reason( e ) );
         }
         catch ( Exception e )
         {
             // Disconnect-time failures are logged but not propagated —
             // the binding is shutting down anyway, and the broker will
             // see the dropped TCP connection on its side.
-            LOG.warnf( "MQTT disconnect did not complete cleanly: %s", e.getMessage() );
+            LOG.warnf( "MQTT disconnect did not complete cleanly: %s", LogText.reason( e ) );
         }
     }
 
     @Override
     public boolean isConnected()
     {
-        return operatorAlive.get() && client != null && client.getState().isConnected();
+        return wanted.get() && client != null && client.getState().isConnected();
     }
 
     @Override
@@ -344,6 +439,45 @@ public class HiveMqClient implements MqttClient
     // ==========================================================================
 
     @Override
+    public boolean publishAndWait( String topic, int qos, boolean retain, byte[] payload, java.time.Duration wait )
+    {
+        if ( topic == null || topic.isBlank() )
+        {
+            throw new TransportException( "publishAndWait() called with blank topic — likely a config mistake" );
+        }
+        if ( !isConnected() )
+        {
+            LOG.debugf( "publish on '%s' dropped — MQTT not connected", topic );
+            metrics.recordOutboundDrop( MqttMetrics.OUTBOUND_NOT_CONNECTED );
+            return false;
+        }
+        metrics.recordPublish();
+        try
+        {
+            client.publishWith()
+                  .topic( topic )
+                  .qos( MqttQos.fromCode( qos ) )
+                  .retain( retain )
+                  .payload( payload )
+                  .send()
+                  .get( wait.toMillis(), TimeUnit.MILLISECONDS );
+            return true;
+        }
+        catch ( InterruptedException e )
+        {
+            Thread.currentThread().interrupt();
+            metrics.recordOutboundDrop( MqttMetrics.OUTBOUND_FAILED );
+            return false;
+        }
+        catch ( Exception e )
+        {
+            LOG.warnf( "publish on '%s' not confirmed within %s: %s", topic, wait, LogText.reason( e ) );
+            metrics.recordOutboundDrop( MqttMetrics.OUTBOUND_FAILED );
+            return false;
+        }
+    }
+
+    @Override
     public void publish( String topic, int qos, boolean retain, byte[] payload )
     {
         if ( topic == null || topic.isBlank() )
@@ -353,6 +487,7 @@ public class HiveMqClient implements MqttClient
         if ( !isConnected() )
         {
             LOG.debugf( "publish on '%s' dropped — MQTT not connected", topic );
+            metrics.recordOutboundDrop( MqttMetrics.OUTBOUND_NOT_CONNECTED );
             return;
         }
         // Per-publish DEBUG log removed — it duplicated the typed lines
@@ -380,6 +515,7 @@ public class HiveMqClient implements MqttClient
                                  if ( err != null )
                                  {
                                      LOG.warnf( err, "publish on '%s' failed", topic );
+                                     metrics.recordOutboundDrop( MqttMetrics.OUTBOUND_FAILED );
                                  }
                              } );
     }
@@ -474,23 +610,43 @@ public class HiveMqClient implements MqttClient
     //  HiveMQ lifecycle listeners
     // ==========================================================================
 
-    /** Called on every CONNACK — initial + every auto-reconnect cycle. */
+    /** Called on every CONNACK — the first one and every reconnection. */
     private void onConnected( MqttClientConnectedContext ctx )
     {
-        LOG.info( "MQTT CONNACK received" );
         // Record the state-change instant for the dashboard "depuis" chip
         // (mirrors SessionTracker's state-change timestamp).
         stateChangedAtRef.set( Instant.now() );
-        // operatorAlive is set by connect() on the first call. Auto-reconnect
-        // cycles also pass through here — make sure the online status is
-        // republished so retained presence stays accurate after a blip.
-        if ( operatorAlive.get() && config.transport().topics().will().enable() )
+
+        if ( !wanted.get() )
+        {
+            // disconnect() was called while the client was still trying to
+            // reach the broker, and this attempt got through. The application
+            // does not want the connection: close it, announce nothing.
+            LOG.info( "MQTT CONNACK received after a disconnect request — closing the connection again" );
+            client.disconnectWith()
+                  .reasonCode( Mqtt5DisconnectReasonCode.NORMAL_DISCONNECTION )
+                  .sessionExpiryInterval( 0 )
+                  .send()
+                  .whenComplete( ( ok, err ) ->
+                                 {
+                                     if ( err != null )
+                                     {
+                                         LOG.debugf( "Closing the unwanted MQTT connection failed: %s", LogText.reason( err ) );
+                                     }
+                                 } );
+            return;
+        }
+
+        LOG.info( "MQTT CONNACK received" );
+        // Announce "online" on every CONNACK so the retained presence is right
+        // after the first connection and after each reconnection.
+        if ( config.transport().topics().will().enable() )
         {
             publishOnlineStatus();
         }
-        // Fire an event so subscribers (CommandSubscriber, future bootstrap
-        // publishers) can (re-)subscribe + re-publish retained context.
-        // With clean-start=true the broker drops subscriptions on every
+        // Fire an event so subscribers (CommandSubscriber, the publishers)
+        // can (re-)subscribe + re-publish retained context. With
+        // clean-start=true the broker drops subscriptions on every
         // disconnect, so we must reissue them on every CONNACK.
         connectedEvent.fire( new MqttConnectedEvent() );
     }
@@ -505,7 +661,7 @@ public class HiveMqClient implements MqttClient
         // dashboard "depuis" chip also reports "disconnected since …".
         stateChangedAtRef.set( Instant.now() );
         String src    = ctx.getSource().name();
-        String reason = ctx.getCause() != null ? ctx.getCause().getMessage() : "";
+        String reason = ctx.getCause() != null ? LogText.reason( ctx.getCause() ) : "";
         // Escalate to ERROR when the disconnect is NOT
         // operator-initiated. HiveMQ's MqttDisconnectSource has 3
         // values:
@@ -519,6 +675,16 @@ public class HiveMqClient implements MqttClient
         // error.log is wired to ERROR-only, so this bubbles into the
         // dedicated error file too.
         boolean cleanOperator = "USER".equals( src );
+        if ( !wanted.get() )
+        {
+            // The application does not want the connection (disconnect() was
+            // called, possibly while the client was still trying to reach the
+            // broker). Tell the client to stop retrying — a plain
+            // client.disconnect() is refused while it is in that state. This
+            // listener runs after the automatic-reconnect one, so this
+            // decision is the one that counts.
+            ctx.getReconnector().reconnect( false );
+        }
         Boolean reconnect     = ( Boolean ) ctx.getReconnector().isReconnect();
         if ( cleanOperator )
         {

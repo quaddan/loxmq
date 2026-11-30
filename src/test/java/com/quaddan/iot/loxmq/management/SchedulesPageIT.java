@@ -53,6 +53,26 @@ class SchedulesPageIT
     }
 
     @Test
+    @DisplayName( "the scripts and the style sheets shared by the pages are served by the program" )
+    void sharedFilesAreServed()
+    {
+        // The pages load nothing from outside loxmq: what they share must
+        // be in the program itself — in the native one too.
+        for ( String file : new String[]{ "/js/i18n.js", "/js/theme.js", "/js/html.js",
+                                          "/css/theme.css", "/css/mobile.css", "/css/button-fx.css" } )
+        {
+            given().when()
+                   .get( file )
+                   .then()
+                   .statusCode( 200 );
+        }
+        given().when()
+               .get( "/js/html.js" )
+               .then()
+               .body( containsString( "window.escapeHtml" ) );
+    }
+
+    @Test
     @DisplayName( "GET /api/v1/schedules without RUNNING session → 503 session-not-running" )
     void listReturns503WhenNotRunning()
     {
@@ -80,16 +100,29 @@ class SchedulesPageIT
     }
 
     @Test
-    @DisplayName( "DELETE /api/v1/schedules/{uuid} with bad uuid → 503 or 400 (depending on order)" )
+    @DisplayName( "DELETE /api/v1/schedules/{uuid} without RUNNING session → 503" )
     void deleteBubblesError()
     {
-        // Session not RUNNING → 503 takes precedence over UUID validation.
-        // (The IllegalStateException is checked first in
-        // MiniserverAdminCommandClient.sendAndAwait.)
+        // A well-formed identifier passes the check; the request then stops
+        // on the session that is not RUNNING.
         given().when()
-               .delete( "/api/v1/schedules/some-fake-uuid-that-is-long-enough-12345" )
+               .delete( "/api/v1/schedules/0a5fa72f-018b-0050-1900000000000000" )
                .then()
                .statusCode( 503 )
                .body( "status", equalTo( "error" ) );
+    }
+
+    @Test
+    @DisplayName( "DELETE /api/v1/schedules/{uuid} with what is not a Loxone identifier → 400, before anything is sent" )
+    void deleteRefusesWhatIsNotAnIdentifier()
+    {
+        // The identifier goes into the address of the request to the
+        // Miniserver as it is: only hexadecimal digits and hyphens pass.
+        given().when()
+               .delete( "/api/v1/schedules/some-fake-uuid-that-is-long-enough-12345" )
+               .then()
+               .statusCode( 400 )
+               .body( "status", equalTo( "error" ) )
+               .body( "code", equalTo( "invalid-input" ) );
     }
 }

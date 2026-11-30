@@ -69,7 +69,7 @@ public final class AdminCommandResponses
      *   <li>{@code 401 / 403} — permission missing : point at Loxone
      *       Config + spec §"Required Rights".</li>
      *   <li>{@code 400} — context-aware : schedule commands
-     *       (addschedule / updateschedule / addsubsched) get the
+     *       (calendarcreateentry / calendarupdateentry) get the
      *       calMode↔calModeAttr hint ; user-group endpoints like
      *       {@code assignusertogroup} with the idempotent "already
      *       assigned" payload get a friendlier "no-op" hint ; everything
@@ -107,9 +107,10 @@ public final class AdminCommandResponses
      *   <li>If {@code value} contains "already assigned" (idempotent
      *       no-op for {@code assignusertogroup}), return a friendly
      *       no-op hint rather than an error tone.</li>
-     *   <li>If {@code cmd} starts with a known schedule verb
-     *       ({@code addschedule}, {@code updateschedule},
-     *       {@code addsubsched}), keep the calMode hint.</li>
+     *   <li>If {@code cmd} is one of the two schedule commands that
+     *       carry a calendar mode ({@code calendarcreateentry},
+     *       {@code calendarupdateentry} — "Operating Mode Schedule",
+     *       §"Administrative Commands"), keep the calMode hint.</li>
      *   <li>Otherwise, generic "malformed input" without misleading
      *       calMode reference.</li>
      * </ol>
@@ -121,9 +122,8 @@ public final class AdminCommandResponses
             return " — already assigned (idempotent no-op). No change needed.";
         }
         if ( cmd != null
-             && ( cmd.startsWith( "addschedule" )
-                  || cmd.startsWith( "updateschedule" )
-                  || cmd.startsWith( "addsubsched" ) ) )
+             && ( cmd.startsWith( "calendarcreateentry" )
+                  || cmd.startsWith( "calendarupdateentry" ) ) )
         {
             return " — malformed input. Check calMode↔calModeAttr "
                    + "consistency (e.g. WEEKDAY needs 3 attrs, "

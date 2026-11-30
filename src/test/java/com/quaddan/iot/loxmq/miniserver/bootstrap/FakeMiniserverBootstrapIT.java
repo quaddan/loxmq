@@ -37,7 +37,7 @@ import static org.hamcrest.Matchers.greaterThanOrEqualTo;
  *   <li>Config overlay actually flowing through to the subprocess —
  *       both the test resource's {@code loxone.miniserver.connection.host/port/secure}
  *       overrides AND the {@code -Dquarkus.profile=dev} from Failsafe.</li>
- *   <li>The full POST → ManagementResource → BootstrapOrchestrator →
+ *   <li>The full POST → SessionResource → BootstrapOrchestrator →
  *       MiniserverHttpClient → JDK HttpClient → fake server chain in
  *       its packaged form.</li>
  * </ul>

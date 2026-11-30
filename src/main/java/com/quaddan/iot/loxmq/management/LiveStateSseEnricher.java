@@ -13,10 +13,8 @@ import com.quaddan.iot.loxmq.miniserver.session.LoxApp3MetadataResolver;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.enterprise.event.ObservesAsync;
 import jakarta.inject.Inject;
-import org.jboss.logging.Logger;
 
 import java.time.Instant;
-import java.util.Locale;
 
 /**
  * Observe binary state events (Value + Text), enrich with metadata
@@ -72,8 +70,6 @@ import java.util.Locale;
 @ApplicationScoped
 public class LiveStateSseEnricher
 {
-    private static final Logger LOG = Logger.getLogger( LiveStateSseEnricher.class );
-
     @Inject
     LoxApp3MetadataResolver resolver;
     @Inject
@@ -103,7 +99,7 @@ public class LiveStateSseEnricher
     private void push( String kind, String uuid, Object rawValue )
     {
         ControlMetadata meta      = resolver.resolve( uuid );
-        String          formatted = formatValue( rawValue, meta.format() );
+        String          formatted = LiveStateText.formatted( rawValue, meta.format() );
         String          valueJson = jsonValue( rawValue );
 
         String payload = """
@@ -112,40 +108,13 @@ public class LiveStateSseEnricher
                                          kind,
                                          Instant.now().toString(),
                                          uuid,
-                                         jsonString( meta.roomName() ),
-                                         jsonString( meta.catName() ),
-                                         jsonString( meta.controlName() ),
+                                         LiveStateText.jsonString( meta.roomName() ),
+                                         LiveStateText.jsonString( meta.catName() ),
+                                         LiveStateText.jsonString( meta.controlName() ),
                                          valueJson,
-                                         jsonString( formatted ),
-                                         jsonString( meta.unit() ) );
+                                         LiveStateText.jsonString( formatted ),
+                                         LiveStateText.jsonString( meta.unit() ) );
         streamResource.pushState( payload );
-    }
-
-    /**
-     * Apply the printf-style format from LoxAPP3 to the raw value. Falls
-     * back to {@code String.valueOf(value)} if the format is empty or
-     * {@code String.format} throws (e.g. the format is malformed for the
-     * value type — observed for Text states whose control has a numeric
-     * format declared).
-     */
-    private static String formatValue( Object rawValue, String format )
-    {
-        if ( format == null || format.isEmpty() || rawValue == null )
-        {
-            return String.valueOf( rawValue );
-        }
-        try
-        {
-            return String.format( Locale.ROOT, format, rawValue );
-        }
-        catch ( RuntimeException e )
-        {
-            // Format mismatch (e.g. %.1f on a String) — log once at TRACE
-            // to avoid spam, return raw value.
-            LOG.tracef( "format mismatch on %s with format=%s — fallback to raw",
-                        rawValue.getClass().getSimpleName(), format );
-            return String.valueOf( rawValue );
-        }
     }
 
     /** Serialise the raw value to a JSON literal: numeric verbatim for
@@ -162,38 +131,6 @@ public class LiveStateSseEnricher
             }
             return d.toString();
         }
-        return jsonString( rawValue.toString() );
-    }
-
-    /** Minimal JSON string escaper — same shape as
-     *  {@code StateStreamResource#jsonString(String)} (which is private),
-     *  duplicated here to avoid coupling. */
-    private static String jsonString( String raw )
-    {
-        if ( raw == null )
-        { return "null"; }
-        StringBuilder sb = new StringBuilder( raw.length() + 8 );
-        sb.append( '"' );
-        for ( int i = 0; i < raw.length(); i++ )
-        {
-            char c = raw.charAt( i );
-            switch ( c )
-            {
-                case '"' -> sb.append( "\\\"" );
-                case '\\' -> sb.append( "\\\\" );
-                case '\n' -> sb.append( "\\n" );
-                case '\r' -> sb.append( "\\r" );
-                case '\t' -> sb.append( "\\t" );
-                default ->
-                {
-                    if ( c < 0x20 )
-                    { sb.append( String.format( "\\u%04x", ( int ) c ) ); }
-                    else
-                    { sb.append( c ); }
-                }
-            }
-        }
-        sb.append( '"' );
-        return sb.toString();
+        return LiveStateText.jsonString( rawValue.toString() );
     }
 }

@@ -59,6 +59,14 @@ import jakarta.inject.Singleton;
  * One extra field lookup per config access. The holder is a singleton —
  * same object lifecycle as a direct {@code @Inject LoxoneConfig}. No
  * performance impact in practice.
+ *
+ * <h3>A related cause, removed at the source</h3>
+ * In the Java version, a bean first created on a thread that carries the
+ * JDK's class loader as context class loader fails in a similar way
+ * ({@code ClassNotFoundException: …InjectionPoint}, reported as
+ * "Error injecting LoxoneConfig"). That cause is removed by
+ * {@link com.quaddan.iot.loxmq.util.AppThreads}. This holder stays: it costs
+ * nothing and covers the case described above.
  */
 @Singleton
 @Startup

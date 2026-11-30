@@ -9,6 +9,7 @@ import com.quaddan.iot.loxmq.miniserver.connection.MiniserverHttpClientFactory;
 import com.quaddan.iot.loxmq.config.LoxoneConfig;
 import com.quaddan.iot.loxmq.miniserver.connection.Endpoint;
 import com.quaddan.iot.loxmq.miniserver.connection.EndpointResolver;
+import com.quaddan.iot.loxmq.util.logging.LogText;
 import jakarta.annotation.PostConstruct;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
@@ -117,12 +118,14 @@ public class MiniserverHttpClient
      * where Loxone tolerates plain HTTP during the handshake even though the
      * WS could carry it encrypted.
      */
-    public String fetchKeyAndSalt( String base64EncodedUser )
+    public String fetchKeyAndSalt( String user )
     {
         String stem = config.miniserver().cmd().getKeyAndSalt();    // "jdev/sys/getkey2"
         // The stem in config has NO trailing slash; the user is appended directly.
-        // (Loxone's spec writes it as "jdev/sys/getkey2/{user}".)
-        return get( buildUrl( stem ) + "/" + base64EncodedUser );
+        // (Loxone's spec writes it as "jdev/sys/getkey2/{user}".) The name is
+        // the plain user name, made fit for an address: a space or an accent
+        // in it used to make the request fail before it left.
+        return get( buildUrl( stem ) + "/" + UrlPath.segment( user ) );
     }
 
     /**
@@ -138,8 +141,21 @@ public class MiniserverHttpClient
      */
     public String fetchHashKey( String decodedUser )
     {
+        return fetchHashKey( decodedUser, requestTimeout );
+    }
+
+    /**
+     * {@link #fetchHashKey(String)} with a deadline of its own, for a caller
+     * that cannot wait for the usual request timeout — a session that is
+     * being closed, a program that is stopping.
+     *
+     * @param timeout how long the whole request may take, connection included
+     */
+    public String fetchHashKey( String decodedUser, Duration timeout )
+    {
         String stem = config.miniserver().cmd().getKey();    // "jdev/sys/getkey"
-        return get( buildUrl( stem ) + "/" + decodedUser );
+        String url  = buildUrl( stem ) + "/" + UrlPath.segment( decodedUser );
+        return get( url, null, url, timeout );
     }
 
     /**
@@ -175,12 +191,14 @@ public class MiniserverHttpClient
      */
     public String sendAuthenticatedAdminGet( String commandPath, String userDecoded, String authtHex )
     {
-        // URL-encode user — Loxone usernames are typically ASCII but
-        // tolerate accents/diacritics. URLEncoder uses + for space; the
-        // Miniserver decodes %20 / + identically.
-        String userEnc = java.net.URLEncoder.encode( userDecoded, java.nio.charset.StandardCharsets.UTF_8 );
+        // A user name may hold a space or an accent. A space is written
+        // %20: a '+' is a space only for a decoder of HTML forms.
+        String userEnc = UrlPath.component( userDecoded );
         String url     = buildUrl( commandPath ) + "?autht=" + authtHex + "&user=" + userEnc;
-        return get( url );
+        // The address holds what authenticates the request and, for some
+        // commands, a code or the hash of a password: a failure shows the
+        // command only.
+        return get( url, null, buildUrl( UrlPath.forLog( commandPath ) ) );
     }
 
     /**
@@ -210,7 +228,8 @@ public class MiniserverHttpClient
     public String fetchSdTest( String basicAuthHeader )
     {
         // Fixed Loxone system command — no config key (it never varies).
-        return get( buildUrl( "jdev/sys/sdtest" ), basicAuthHeader );
+        String url = buildUrl( "jdev/sys/sdtest" );
+        return get( url, basicAuthHeader, url );
     }
 
     // ==========================================================================
@@ -233,18 +252,28 @@ public class MiniserverHttpClient
 
     private String get( String url )
     {
-        return get( url, null );
+        return get( url, null, url );
     }
 
     /**
      * GET with an optional {@code Authorization} header — used by
-     * {@link #fetchSdTest} to carry the HTTP Basic credential. The header
-     * value is NEVER logged; only the URL (which carries no credentials) is
-     * traced.
+     * {@link #fetchSdTest} to carry the HTTP Basic credential.
+     *
+     * <p>Neither the header value nor {@code url} is ever written to a log
+     * or to the message of an exception: {@code shown} is what stands for
+     * the address there. It is the address itself when it holds nothing
+     * secret, and {@link UrlPath#forLog(String) the command only} for an
+     * admin request.
      */
-    private String get( String url, String authorizationHeader )
+    private String get( String url, String authorizationHeader, String shown )
     {
-        LOG.tracef( "HTTP GET → %s", url );
+        return get( url, authorizationHeader, shown, requestTimeout );
+    }
+
+    /** @param timeout how long the request may take, connection included */
+    private String get( String url, String authorizationHeader, String shown, Duration timeout )
+    {
+        LOG.tracef( "HTTP GET → %s", shown );
 
         // Connection header NOT included explicitly: the JDK
         // HttpClient marks it as "restricted" (see
@@ -255,7 +284,7 @@ public class MiniserverHttpClient
         // (see {@link #init}).
         HttpRequest.Builder builder = HttpRequest.newBuilder()
                                                  .uri( URI.create( url ) )
-                                                 .timeout( requestTimeout )
+                                                 .timeout( timeout )
                                                  .GET()
                                                  .header( "Accept", "application/json, text/plain" );
         if ( authorizationHeader != null && !authorizationHeader.isBlank() )
@@ -268,7 +297,7 @@ public class MiniserverHttpClient
             HttpResponse< String > response = httpClient.send( request, HttpResponse.BodyHandlers.ofString() );
             LOG.tracef( "HTTP %d ← %s (body=%d chars)",
                         ( Integer ) response.statusCode(),
-                        ( Object ) url,
+                        ( Object ) shown,
                         ( Integer ) ( response.body() == null ? 0 : response.body().length() ) );
 
             if ( response.statusCode() == 200 )
@@ -277,21 +306,21 @@ public class MiniserverHttpClient
                 if ( body == null || body.isBlank() )
                 {
                     throw new InvalidLoxoneResponseException(
-                            "HTTP 200 from " + url + " but body is empty" );
+                            "HTTP 200 from " + shown + " but body is empty" );
                 }
                 return body;
             }
             throw new InvalidLoxoneResponseException(
-                    "HTTP " + response.statusCode() + " from " + url );
+                    "HTTP " + response.statusCode() + " from " + shown );
         }
         catch ( InterruptedException e )
         {
             Thread.currentThread().interrupt();
-            throw new InvalidLoxoneResponseException( "Interrupted while calling " + url, e );
+            throw new InvalidLoxoneResponseException( "Interrupted while calling " + shown, e );
         }
         catch ( IOException e )
         {
-            throw new InvalidLoxoneResponseException( "I/O failure calling " + url + ": " + e.getMessage(), e );
+            throw new InvalidLoxoneResponseException( "I/O failure calling " + shown + ": " + LogText.reason( e ), e );
         }
     }
 }

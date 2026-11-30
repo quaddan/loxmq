@@ -60,14 +60,13 @@ public enum SessionState
     RUNNING,
 
     /**
-     * A {@code jdev/sys/refreshjwt} command has been sent over
-     * the WS and we're waiting for the new-token reply. Transient state —
-     * loops back to {@link #RUNNING} on success or fails the handshake on
-     * rejection (which the reconnect scheduler then picks up).
+     * No longer entered. A token refresh used to move the session here until
+     * the reply arrived; during that window state updates and commands were
+     * dropped, so the session now stays {@link #RUNNING} for the whole refresh
+     * (see {@code SessionOrchestrator#refreshToken}).
      * <p>
-     * Binary state-event frames continue to arrive during this window;
-     * they're handled exactly as if {@link #RUNNING} (the binary-states
-     * decoder consumes them).
+     * The constant is kept so that nothing that knows its name breaks; code
+     * that tests "is the session up?" treats it exactly like {@link #RUNNING}.
      */
     AWAITING_TOKEN_REFRESH_REPLY,
 
