@@ -354,7 +354,10 @@ class BootAutoStarterTest
         public void publish( String t, int q, boolean r, byte[] p ) { /* no-op */ }
 
         @Override
-        public void subscribe( String t, int q, MqttMessageHandler h ) { /* no-op */ }
+        public java.util.concurrent.CompletionStage< Void > subscribe( String t, int q, MqttMessageHandler h )
+        {
+            return java.util.concurrent.CompletableFuture.completedFuture( null );
+        }
 
         @Override
         public void unsubscribe( String t ) { /* no-op */ }

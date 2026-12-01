@@ -93,6 +93,18 @@ public interface MiniserverWebSocket
     /** Callback contract for inbound WebSocket events. */
     interface Listener
     {
+        /**
+         * {@code false} once the connection attempt this listener stands for
+         * has ended on our side — stopped by the operator, replaced by a
+         * newer attempt, given up. The transport asks before it opens a
+         * connection for this listener: a connect that comes late, after a
+         * newer one, must not take the place of the connection in use.
+         */
+        default boolean stillWanted()
+        {
+            return true;
+        }
+
         void onOpen();
 
         void onText( String message );

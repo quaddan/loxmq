@@ -8,6 +8,7 @@ package com.quaddan.iot.loxmq.management;
 import com.quaddan.iot.loxmq.miniserver.session.SessionStateChangedEvent;
 import com.quaddan.iot.loxmq.transport.MqttConnectedEvent;
 import com.quaddan.iot.loxmq.transport.MqttDisconnectedEvent;
+import com.quaddan.iot.loxmq.transport.MqttInboundChangedEvent;
 import com.quaddan.iot.loxmq.util.logging.LogText;
 import io.smallrye.mutiny.Multi;
 import io.smallrye.mutiny.operators.multi.processors.BroadcastProcessor;
@@ -156,6 +157,22 @@ public class StateStreamResource
                 ev.at().toString(),
                 ev.source(),
                 LiveStateText.jsonString( ev.reason() ) ) );
+    }
+
+    /**
+     * CDI observer: on a {@link MqttInboundChangedEvent} — the broker accepted
+     * or refused the subscription to the command topics on a connection that
+     * stays open — emits a {@code {"type":"mqtt-commands",…}} payload (ts,
+     * subscribed, problem) onto the SSE stream, so that the dashboard shows
+     * it without waiting for a reload.
+     */
+    public void onMqttInboundChanged( @Observes MqttInboundChangedEvent ev )
+    {
+        emit( """
+              {"type":"mqtt-commands","ts":"%s","subscribed":%s,"problem":%s}""".formatted(
+                ev.at().toString(),
+                ev.subscribed(),
+                LiveStateText.jsonString( ev.problem() ) ) );
     }
 
     /**

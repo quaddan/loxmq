@@ -48,7 +48,7 @@ Every version tag publishes ready-to-run assets on its **GitHub Release**
 (`https://github.com/quaddan/loxmq/releases`). Grab them and check the checksums:
 
 ```bash
-V=1.3.0                                         # the release you want
+V=1.3.1                                         # the release you want
 base="https://github.com/quaddan/loxmq/releases/download/v$V"
 curl -fLO "$base/loxmq-$V-linux-amd64"          # native binary, prod profile baked in
 curl -fLO "$base/env.example"                   # configuration template
@@ -141,7 +141,7 @@ Then **verify it is running** with §6. Day-2 operations live in
 
 > **Updating an installation that already runs as a service?** Install the
 > new program **and the service file that comes with it** — the one of
-> 1.3.0 is required. See
+> 1.3.0 or later is required. See
 > [service/README.md §8](./service/README.md#8-updating-to-a-new-version).
 
 > **Prefer to build from source** (or need ARM)? Continue with the numbered
@@ -312,7 +312,7 @@ than a second, uses ~50–80 MB RSS and is fully standalone (no JVM required).
             -Dquarkus.native.container-build=true -DskipTests
 ```
 
-Binary: `target/loxmq-1.3.0-runner` (~94 MB). See **[NATIVE.md](./NATIVE.md)**
+Binary: `target/loxmq-1.3.1-runner` (~94 MB). See **[NATIVE.md](./NATIVE.md)**
 for details.
 
 > For a **production** image, build with `-Dquarkus.profile=prod` so the
@@ -324,10 +324,10 @@ for details.
 
 ```bash
 # Launch directly (no JVM):
-./target/loxmq-1.3.0-runner -Dquarkus.profile=dev
+./target/loxmq-1.3.1-runner -Dquarkus.profile=dev
 
 # Smoke test without contacting a real Miniserver (no auto bootstrap):
-./target/loxmq-1.3.0-runner -Dquarkus.profile=dev -Dloxone.boot.auto-start=false
+./target/loxmq-1.3.1-runner -Dquarkus.profile=dev -Dloxone.boot.auto-start=false
 ```
 
 Environment variables (`source .env`) and `-D…` properties are honoured
@@ -342,7 +342,7 @@ bootstrap → Miniserver connect → MQTT connect on its own:
 
 ```bash
 curl -s http://localhost:8080/q/health/live    # process up?
-curl -s http://localhost:8080/q/health/ready    # UP only when session RUNNING AND broker connected
+curl -s http://localhost:8080/q/health/ready    # UP only when session RUNNING, broker connected AND command topics subscribed
 curl -s http://localhost:8080/api/v1/state      # session.state == "RUNNING", broker.connected == true
 curl -s http://localhost:8080/q/metrics         # the publish counter grows once states flow
 ```
@@ -455,7 +455,7 @@ sudo chown root:loxmq /etc/loxmq/env && sudo chmod 0640 /etc/loxmq/env
 
 ```bash
 # Native binary, built with the prod profile (§5.1 with -Dquarkus.profile=prod):
-sudo install -o loxmq -g loxmq -m 0755 target/loxmq-1.3.0-runner /opt/loxmq/loxmq
+sudo install -o loxmq -g loxmq -m 0755 target/loxmq-1.3.1-runner /opt/loxmq/loxmq
 
 # systemd unit (native shown; use loxmq-jvm.service for the fast-jar):
 sudo cp service/loxmq-native.service /etc/systemd/system/
@@ -476,14 +476,15 @@ port `:8080` redirects to it. To bind privileged `:443` instead, uncomment
 ```bash
 # Health over HTTPS (use your real FQDN; -k only if the chain is self-signed):
 curl -s https://loxmq.example.com:8443/q/health/live
-curl -s https://loxmq.example.com:8443/q/health/ready    # UP once Miniserver + broker are connected
+curl -s https://loxmq.example.com:8443/q/health/ready    # UP once Miniserver + broker are connected and the command topics subscribed
 
 # Live logs:
 journalctl -u loxmq-native.service -f
 ```
 
 `health/ready` flips to **UP** once `session.state` is `RUNNING` and the
-broker is connected (~1 s on native). If it stays `DOWN`, jump to
+broker is connected, with loxmq subscribed to the command topics (~1 s on
+native). If it stays `DOWN`, jump to
 **[RUNBOOK.md](./RUNBOOK.md)** — it is organised by symptom.
 
 ---
@@ -551,7 +552,7 @@ docker compose -f docker-compose.published.yml logs -f
 ```
 
 `health/ready` flips to **UP** once the Miniserver session reaches `RUNNING`
-and the broker is connected. If it stays `DOWN`, see §9 and
+and the broker is connected, with loxmq subscribed to the command topics. If it stays `DOWN`, see §9 and
 **[RUNBOOK.md](./RUNBOOK.md)**.
 
 ---

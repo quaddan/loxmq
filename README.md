@@ -107,14 +107,14 @@ Both links can be encrypted, and each one reconnects by itself.
 French / English / German, light or dark theme, usable on a phone:
 
 | Page         | What you do there                                                          |
-|--------------|-----------------------------------------------------------------------------|
-| `/`          | Dashboard: connection to the Miniserver and to the broker, health, actions  |
-| `/states`    | Watch the Miniserver states live, filter by room / category / name          |
-| `/commands`  | Send a command to a control; pause the processing of MQTT commands          |
-| `/schedules` | Edit the Miniserver operating-mode calendar                                 |
-| `/users`     | Manage Miniserver users and groups                                          |
-| `/logs`      | Read the log files, follow them live, delete old ones                       |
-| `/system`    | Run a Miniserver diagnostic command and read the answer                     |
+|--------------|----------------------------------------------------------------------------|
+| `/`          | Dashboard: connection to the Miniserver and to the broker, health, actions |
+| `/states`    | Watch the Miniserver states live, filter by room / category / name         |
+| `/commands`  | Send a command to a control; pause the processing of MQTT commands         |
+| `/schedules` | Edit the Miniserver operating-mode calendar                                |
+| `/users`     | Manage Miniserver users and groups                                         |
+| `/logs`      | Read the log files, follow them live, delete old ones                      |
+| `/system`    | Run a Miniserver diagnostic command and read the answer                    |
 
 Everything the web interface does is also available through a REST API.
 
@@ -162,9 +162,12 @@ Hosts, identifiers and names are made up: the pages are real, the installation t
 
 ## Quick start
 
-You need three things in every case: the address of your Miniserver, the
-address of your MQTT broker (it must speak MQTT v5), and a Loxone user account
-for `loxmq` (without Multi-Factor Authentication).
+You need four things in every case:
+
+- the address and port of your Loxone Miniserver
+- a Loxone user account (credentials) for `loxmq` (without Multi-Factor Authentication)
+- the address and port of your MQTT broker (it must speak MQTT v5)
+- the credentials of your MQTT broker
 
 ### Option 1 — The native program for Linux (recommended)
 
@@ -221,18 +224,18 @@ identifier you choose for your installation (`LOXONE_MINISERVER_APP_ID`).
 
 **Published by loxmq**
 
-| Topic                    | Content                                                    | Retained |
-|--------------------------|------------------------------------------------------------|:--------:|
-| `status`                 | `online` / `offline` — is loxmq connected to the broker    |   yes    |
-| `miniserver_status`      | is loxmq connected to the Miniserver, as JSON (see below)  |   yes    |
-| `states/type_2/<uuid>`   | a numeric state (one message per Loxone state)             |   yes    |
-| `states/type_3/<uuid>`   | a text state                                               |   yes    |
-| `states/type_4`          | daytimer (schedule) states, as JSON                        |   yes    |
-| `states/type_7`          | weather states, as JSON                                    |   yes    |
-| `app_info`               | information about the Miniserver and the connection        |   yes    |
-| `loxapp3`                | the Miniserver structure file (rooms, categories, controls) |   yes    |
-| `command_response`       | the Miniserver's answer to a command                       |    no    |
-| `out_of_service`         | notice that the Miniserver is restarting                   |    no    |
+| Topic                  | Content                                                     | Retained |
+|------------------------|-------------------------------------------------------------|:--------:|
+| `status`               | `online` / `offline` — is loxmq connected to the broker     |   yes    |
+| `miniserver_status`    | is loxmq connected to the Miniserver, as JSON (see below)   |   yes    |
+| `states/type_2/<uuid>` | a numeric state (one message per Loxone state)              |   yes    |
+| `states/type_3/<uuid>` | a text state                                                |   yes    |
+| `states/type_4`        | daytimer (schedule) states, as JSON                         |   yes    |
+| `states/type_7`        | weather states, as JSON                                     |   yes    |
+| `app_info`             | information about the Miniserver and the connection         |   yes    |
+| `loxapp3`              | the Miniserver structure file (rooms, categories, controls) |   yes    |
+| `command_response`     | the Miniserver's answer to a command                        |    no    |
+| `out_of_service`       | notice that the Miniserver is restarting                    |    no    |
 
 Numeric and text states can also be grouped into one JSON message per update
 instead of one message per state (`loxone.transport.mode`).
@@ -242,9 +245,20 @@ established — published at each change, and again at each connection to the
 broker:
 
 ```json
-{ "connected": true, "since": "2026-11-30T13:39:24+01:00" }
-{ "connected": false, "since": "2026-11-30T11:40:13+01:00",
-  "reason": "nothing received from the Miniserver for 10.2 s (close code 1006)" }
+{
+    "connected": true,
+    "since": "2026-11-30T13:39:24+01:00"
+}
+```
+
+or
+
+```json
+{
+    "connected": false,
+    "since": "2026-11-30T11:40:13+01:00",
+    "reason": "nothing received from the Miniserver for 10.2 s (close code 1006)"
+}
 ```
 
 `since` is the moment of the change, in the local time of the machine that
@@ -257,9 +271,9 @@ how to turn the two into one Home Assistant sensor.
 
 **Read by loxmq**
 
-| Topic     | Payload                                                                                   |
-|-----------|-------------------------------------------------------------------------------------------|
-| `command` | `{"uuid":"<control uuid>","command":"on"}` — sent to that control                          |
+| Topic     | Payload                                                                                        |
+|-----------|------------------------------------------------------------------------------------------------|
+| `command` | `{"uuid":"<control uuid>","command":"on"}` — sent to that control                              |
 | `api`     | `{"virtual_input_text":"…","function_block":"…","input":"…","value":"…"}` — sets a block input |
 
 Publish commands **without the retain flag**: retained commands are ignored on
@@ -269,12 +283,12 @@ purpose, otherwise they would be replayed at every reconnection.
 
 ## Health and API
 
-| Address           | Purpose                                             |
-|-------------------|-----------------------------------------------------|
-| `/q/health/ready` | "Is everything connected?" (Miniserver and broker)   |
-| `/q/health/live`  | "Is the program running?"                           |
-| `/q/metrics`      | Counters for Prometheus                             |
-| `/q/swagger-ui`   | Interactive documentation of the whole REST API     |
+| Address           | Purpose                                            |
+|-------------------|----------------------------------------------------|
+| `/q/health/ready` | "Is everything connected?" (Miniserver, broker, command topics) |
+| `/q/health/live`  | "Is the program running?"                          |
+| `/q/metrics`      | Counters for Prometheus                            |
+| `/q/swagger-ui`   | Interactive documentation of the whole REST API    |
 
 ---
 
@@ -290,18 +304,18 @@ purpose, otherwise they would be replayed at every reconnection.
 
 ## Documentation
 
-| Document                                   | Read it when you want to…                              |
-|--------------------------------------------|--------------------------------------------------------|
-| [INSTALL.md](./INSTALL.md)                 | install and start loxmq                                |
-| [docker/README.md](./docker/README.md)     | run it with Docker                                     |
-| [CONFIGURATION.md](./CONFIGURATION.md)     | look up a setting                                      |
-| [ADMIN.md](./ADMIN.md)                     | use the web interface pages                            |
-| [FAQ.md](./FAQ.md)                         | find a quick answer                                    |
-| [RUNBOOK.md](./RUNBOOK.md)                 | fix something that does not work                       |
-| [SECURITY.md](./SECURITY.md)               | understand what is protected, or report a vulnerability |
-| [ARCHITECTURE.md](./ARCHITECTURE.md)       | understand how it works inside                         |
-| [NATIVE.md](./NATIVE.md) · [TESTS.md](./TESTS.md) · [CONTRIBUTING.md](./CONTRIBUTING.md) | build, test and contribute |
-| [CHANGELOG.md](./CHANGELOG.md)             | see what changed in each release                       |
+| Document                                                                                 | Read it when you want to…                               |
+|------------------------------------------------------------------------------------------|---------------------------------------------------------|
+| [INSTALL.md](./INSTALL.md)                                                               | install and start loxmq                                 |
+| [docker/README.md](./docker/README.md)                                                   | run it with Docker                                      |
+| [CONFIGURATION.md](./CONFIGURATION.md)                                                   | look up a setting                                       |
+| [ADMIN.md](./ADMIN.md)                                                                   | use the web interface pages                             |
+| [FAQ.md](./FAQ.md)                                                                       | find a quick answer                                     |
+| [RUNBOOK.md](./RUNBOOK.md)                                                               | fix something that does not work                        |
+| [SECURITY.md](./SECURITY.md)                                                             | understand what is protected, or report a vulnerability |
+| [ARCHITECTURE.md](./ARCHITECTURE.md)                                                     | understand how it works inside                          |
+| [NATIVE.md](./NATIVE.md) · [TESTS.md](./TESTS.md) · [CONTRIBUTING.md](./CONTRIBUTING.md) | build, test and contribute                              |
+| [CHANGELOG.md](./CHANGELOG.md)                                                           | see what changed in each release                        |
 
 ---
 

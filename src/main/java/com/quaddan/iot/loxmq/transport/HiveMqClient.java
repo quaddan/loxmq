@@ -13,6 +13,7 @@ import com.hivemq.client.mqtt.lifecycle.MqttClientDisconnectedContext;
 import com.hivemq.client.mqtt.mqtt5.Mqtt5AsyncClient;
 import com.hivemq.client.mqtt.mqtt5.Mqtt5Client;
 import com.hivemq.client.mqtt.mqtt5.Mqtt5ClientBuilder;
+import com.hivemq.client.mqtt.mqtt5.exceptions.Mqtt5SubAckException;
 import com.hivemq.client.mqtt.mqtt5.message.disconnect.Mqtt5DisconnectReasonCode;
 import com.quaddan.iot.loxmq.miniserver.session.JdkMiniserverWebSocket;
 import com.quaddan.iot.loxmq.config.LoxoneConfig;
@@ -27,7 +28,9 @@ import org.jboss.logging.Logger;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -521,12 +524,13 @@ public class HiveMqClient implements MqttClient
     }
 
     @Override
-    public void subscribe( String topicFilter, int qos, MqttMessageHandler handler )
+    public CompletionStage< Void > subscribe( String topicFilter, int qos, MqttMessageHandler handler )
     {
         if ( client == null )
         {
             throw new TransportException( "subscribe() called before client init" );
         }
+        CompletableFuture< Void > answer = new CompletableFuture<>();
         client.subscribeWith()
               .topicFilter( topicFilter )
               .qos( MqttQos.fromCode( qos ) )
@@ -548,13 +552,40 @@ public class HiveMqClient implements MqttClient
                              {
                                  if ( err != null )
                                  {
-                                     LOG.warnf( err, "subscribe on '%s' failed", topicFilter );
+                                     // Said by the caller, once, in words an
+                                     // operator can act on — it is the one
+                                     // that asks again.
+                                     String why = whySubscriptionFailed( err );
+                                     LOG.debugf( "subscribe on '%s' failed: %s", topicFilter, why );
+                                     answer.completeExceptionally( new TransportException( why, err ) );
                                  }
                                  else
                                  {
                                      LOG.infof( "subscribed to '%s' (qos=%d)", topicFilter, ( Integer ) qos );
+                                     answer.complete( null );
                                  }
                              } );
+        return answer;
+    }
+
+    /**
+     * Why a subscription did not come about. A broker that refuses answers
+     * the request with a code ({@code NOT_AUTHORIZED} when an access rule
+     * does not let this user subscribe) and keeps the connection open.
+     */
+    static String whySubscriptionFailed( Throwable failure )
+    {
+        Throwable cause = failure instanceof CompletionException && failure.getCause() != null ? failure.getCause() : failure;
+        if ( cause instanceof Mqtt5SubAckException refusal )
+        {
+            StringBuilder why = new StringBuilder( "refused by the broker: " );
+            why.append( refusal.getMqttMessage().getReasonCodes().stream().map( Enum::name )
+                               .collect( java.util.stream.Collectors.joining( ", " ) ) );
+            refusal.getMqttMessage().getReasonString()
+                   .ifPresent( said -> why.append( " — " ).append( LogText.oneLine( said.toString() ) ) );
+            return why.toString();
+        }
+        return LogText.reason( cause );
     }
 
     /**

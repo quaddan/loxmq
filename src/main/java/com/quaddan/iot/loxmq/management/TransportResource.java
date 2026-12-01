@@ -9,6 +9,7 @@ import com.quaddan.iot.loxmq.config.LoxoneConfig;
 import com.quaddan.iot.loxmq.transport.MqttClient;
 import com.quaddan.iot.loxmq.transport.TransportException;
 import com.quaddan.iot.loxmq.transport.connection.TransportConnectionResolver;
+import com.quaddan.iot.loxmq.transport.subscribe.CommandSubscriber;
 import com.quaddan.iot.loxmq.util.logging.LogText;
 import jakarta.inject.Inject;
 import jakarta.ws.rs.GET;
@@ -49,6 +50,9 @@ public class TransportResource
 
     @Inject
     MqttClient mqtt;
+
+    @Inject
+    CommandSubscriber commands;
 
     // ==========================================================================
     //  Transport (MQTT broker)
@@ -123,7 +127,9 @@ public class TransportResource
     /**
      * {@code GET /api/v1/transport/status} — lightweight broker connection probe.
      * <p>
-     * Read-only; returns HTTP 200 with {@code connected} ({@code mqtt.isConnected()}), {@code broker}
+     * Read-only; returns HTTP 200 with {@code connected} ({@code mqtt.isConnected()}),
+     * {@code commandsSubscribed} (the broker accepted the subscription to the command topics;
+     * {@code commandsProblem} says why when it did not), {@code broker}
      * (host:port) and the resolved {@code scheme}. Cheaper than {@code /state} — no session/cache
      * aggregation.
      */
@@ -135,9 +141,15 @@ public class TransportResource
                               "it doesn't aggregate session / cache / handshake info." )
     public Response transportStatus()
     {
-        return Response.ok( Map.of(
-                "connected", mqtt.isConnected(),
-                "broker", config.transport().connection().host() + ":" + config.transport().connection().port(),
-                "scheme", transportResolver.effectiveProtocol() ) ).build();
+        // commandsSubscribed: the broker accepted the subscription to the
+        // command topics. A connection that is open does not say it — a
+        // broker can refuse a subscription and keep the connection.
+        Map< String, Object > status = new java.util.LinkedHashMap<>();
+        status.put( "connected", mqtt.isConnected() );
+        status.put( "commandsSubscribed", commands.subscribed() );
+        commands.problem().ifPresent( problem -> status.put( "commandsProblem", problem ) );
+        status.put( "broker", config.transport().connection().host() + ":" + config.transport().connection().port() );
+        status.put( "scheme", transportResolver.effectiveProtocol() );
+        return Response.ok( status ).build();
     }
 }

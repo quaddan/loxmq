@@ -180,7 +180,7 @@ public final class MosquittoTestResource implements QuarkusTestResourceLifecycle
      *       rather than masking the real environment problem.</li>
      * </ul>
      */
-    private static void detectRootlessDockerSocket()
+    static void detectRootlessDockerSocket()
     {
         if ( System.getenv( "DOCKER_HOST" ) != null )
         { return; }

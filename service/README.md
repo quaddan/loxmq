@@ -207,7 +207,7 @@ Download the released program as described in *Quick install* of
 # Built inside a container — nothing else to install.
 ./mvnw -DskipTests -Pnative -Dquarkus.profile=prod -Dquarkus.native.container-build=true package
 
-scp target/loxmq-1.3.0-runner prod:/opt/loxmq/loxmq
+scp target/loxmq-1.3.1-runner prod:/opt/loxmq/loxmq
 ssh prod 'sudo chown loxmq:loxmq /opt/loxmq/loxmq && sudo chmod 0755 /opt/loxmq/loxmq'
 ```
 
@@ -335,7 +335,7 @@ it**. Install both each time. The service file rarely changes — but when it
 does, the program alone does not bring the change.
 
 ```bash
-V=1.3.0                      # the release you downloaded (INSTALL.md, Quick install)
+V=1.3.1                      # the release you downloaded (INSTALL.md, Quick install)
 
 sudo systemctl stop loxmq-native.service
 sudo install -o loxmq -g loxmq -m 0755 "loxmq-$V-linux-amd64" /opt/loxmq/loxmq

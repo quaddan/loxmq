@@ -122,8 +122,11 @@ it goes straight to the Miniserver and you get the result immediately.
   reconnection loxmq subscribes to the command topics again and republishes
   its status, the Miniserver information, the structure file and the last
   known value of every state — so a change that happened while the broker was
-  away is not lost. A broker that vanishes without closing anything is
-  noticed after two minutes at most.
+  away is not lost. A subscription the broker refuses — an access rule — is
+  asked for again every 30 seconds for as long as the connection lasts, and
+  the dashboard and `/q/health/ready` say meanwhile that commands cannot
+  arrive. A broker that vanishes without closing anything is noticed after
+  two minutes at most.
 - **One connection each** — loxmq holds one connection to the Miniserver and
   one to the broker. A new one is only opened once the previous one is ended,
   and a connection that loxmq closes is dropped even when the other side no

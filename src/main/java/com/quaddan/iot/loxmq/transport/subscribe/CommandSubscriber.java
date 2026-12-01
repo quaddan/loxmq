@@ -14,8 +14,13 @@ import com.quaddan.iot.loxmq.miniserver.command.MiniserverCommand;
 import com.quaddan.iot.loxmq.miniserver.command.MiniserverCommandEvent;
 import com.quaddan.iot.loxmq.transport.MqttClient;
 import com.quaddan.iot.loxmq.transport.MqttConnectedEvent;
+import com.quaddan.iot.loxmq.transport.MqttDisconnectedEvent;
+import com.quaddan.iot.loxmq.transport.MqttInboundChangedEvent;
 import com.quaddan.iot.loxmq.transport.MqttMetrics;
+import com.quaddan.iot.loxmq.util.AppThreads;
 import com.quaddan.iot.loxmq.util.logging.LogText;
+import jakarta.annotation.PostConstruct;
+import jakarta.annotation.PreDestroy;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.enterprise.event.Event;
 import jakarta.enterprise.event.Observes;
@@ -23,6 +28,24 @@ import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
 
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.CompletionStage;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
 
 /**
  * Subscribes to the two inbound MQTT topics on every broker CONNACK and
@@ -133,6 +156,58 @@ public class CommandSubscriber
     Event< MiniserverCommandEvent >                commandEvent;
     @Inject
     Event< MiniserverApiConnectorSetCommandEvent > apiSetEvent;
+    @Inject
+    Event< MqttInboundChangedEvent >               inboundChanged;
+
+    // ----------------------------------------------------------------------
+    //  What the broker says of the two subscriptions
+    //
+    //  A connection that is open says nothing about its subscriptions: a
+    //  broker can refuse one — an access rule that does not let this user
+    //  subscribe — and keep the connection. States then go out, commands do
+    //  not come in, and nothing else tells. So the answer to each request is
+    //  kept here, a subscription that was not obtained is asked for again
+    //  every `retry-interval` for as long as the connection lasts, and
+    //  whoever shows the state of the broker asks subscribed() / problem().
+    // ----------------------------------------------------------------------
+
+    /** Guards the fields below. Never held while the broker is asked. */
+    private final Object                inbound  = new Object();
+    /** Counts the connections to the broker and their ends: the answer to a
+     *  request made on an earlier connection is recognised and ignored. */
+    private long                        link;
+    /** {@code true} between a connection to the broker and its end. */
+    private boolean                     linked;
+    /** The topics the broker accepted the subscription to, on this connection. */
+    private final Set< String >         accepted = new HashSet<>();
+    /** The topics whose subscription was not obtained on this connection, and why. */
+    private final Map< String, String > refused  = new LinkedHashMap<>();
+    /** The timer that asks again — one at most. */
+    private ScheduledFuture< ? >        retry;
+    private ScheduledExecutorService    timer;
+    private volatile Duration           retryInterval;
+
+    @PostConstruct
+    void startTimer()
+    {
+        timer         = new ScheduledThreadPoolExecutor( 1, AppThreads.daemon( "loxmq-mqtt-resubscribe" ) );
+        retryInterval = config.transport().topics().subscribe().retryInterval();
+    }
+
+    @PreDestroy
+    void stopTimer()
+    {
+        if ( timer != null )
+        {
+            timer.shutdownNow();
+        }
+    }
+
+    /** For the tests: how long before a subscription that was not obtained is asked for again. */
+    void retryEvery( Duration interval )
+    {
+        retryInterval = interval;
+    }
 
     /** (Re-)subscribe to the inbound topics each time MQTT establishes a
      *  session with the broker. Sync observer — runs on the firing thread
@@ -158,13 +233,266 @@ public class CommandSubscriber
                    cmdSpec.topic(), ( Integer ) cmdSpec.qos(),
                    apiSpec.topic(), ( Integer ) apiSpec.qos() );
 
-        // Drop any stale callback from a previous CONNACK before
-        // registering the new one.
-        mqtt.unsubscribe( cmdSpec.topic() );
-        mqtt.unsubscribe( apiSpec.topic() );
+        long            onLink;
+        List< Request > sent;
+        synchronized ( inbound )
+        {
+            // A new connection: what the previous one was told is over.
+            onLink = ++link;
+            linked = true;
+            accepted.clear();
+            refused.clear();
+            cancelRetry();
+            sent = send( onLink, List.of( cmdSpec.topic(), apiSpec.topic() ) );
+        }
+        listen( sent );
+    }
 
-        mqtt.subscribe( cmdSpec.topic(), cmdSpec.qos(), this::onIncomingCommand );
-        mqtt.subscribe( apiSpec.topic(), apiSpec.qos(), this::onIncomingApi );
+    /** The connection to the broker has ended: its subscriptions with it.
+     *  Nothing is asked again before the next connection. */
+    public void onMqttDisconnected( @Observes MqttDisconnectedEvent event )
+    {
+        synchronized ( inbound )
+        {
+            link++;
+            linked = false;
+            accepted.clear();
+            refused.clear();
+            cancelRetry();
+        }
+    }
+
+    /**
+     * {@code true} when the broker has accepted the subscription to both
+     * inbound topics on the connection in place: what is published there
+     * reaches loxmq. {@code false} without a connection, while the answer
+     * of the broker is awaited, and when it refused.
+     */
+    public boolean subscribed()
+    {
+        synchronized ( inbound )
+        {
+            return subscribedNow();
+        }
+    }
+
+    /**
+     * Why commands cannot arrive although the connection to the broker is
+     * open: the subscriptions that were not obtained, each with what the
+     * broker answered. Empty when nothing was refused.
+     */
+    public Optional< String > problem()
+    {
+        synchronized ( inbound )
+        {
+            String problem = problemNow();
+            return problem.isEmpty() ? Optional.empty() : Optional.of( problem );
+        }
+    }
+
+    /** Caller holds {@link #inbound}. */
+    private boolean subscribedNow()
+    {
+        return linked && refused.isEmpty()
+               && accepted.contains( config.transport().topics().subscribe().command().topic() )
+               && accepted.contains( config.transport().topics().subscribe().api().topic() );
+    }
+
+    /** Caller holds {@link #inbound}. */
+    private String problemNow()
+    {
+        return refused.entrySet().stream()
+                      .map( e -> "no subscription to '" + e.getKey() + "' (" + e.getValue() + ")" )
+                      .collect( Collectors.joining( "; " ) );
+    }
+
+    /** A request for the subscription to {@code topic}, sent on the
+     *  connection numbered {@code onLink}, and its answer to come. */
+    private record Request( long onLink, String topic, CompletionStage< Void > answer )
+    {
+    }
+
+    /**
+     * Asks the broker for the subscription to each of {@code topics}, on the
+     * connection numbered {@code onLink}. The callback of a previous request
+     * for the same topic is dropped first (see {@link #onMqttConnected}).
+     *
+     * <p>Caller holds {@link #inbound}, in the very section that checked that
+     * this connection is the one in place. The events of the connection take
+     * the same lock: a request meant for an earlier connection can never go
+     * out after a newer connection was announced — the requests of the newest
+     * connection are always the last ones the broker receives. (A check
+     * followed by a send outside the lock let a retry of the earlier
+     * connection follow them: its UNSUBSCRIBE dropped what the new connection
+     * had just obtained, and its answer, ignored, left loxmq saying
+     * "subscribed" while the broker held nothing.) Nothing waits here: the
+     * client is handed the requests, and answers later — see
+     * {@link #listen}.
+     */
+    private List< Request > send( long onLink, List< String > topics )
+    {
+        LoxoneConfig.SubscribeSpec cmdSpec = config.transport().topics().subscribe().command();
+        LoxoneConfig.SubscribeSpec apiSpec = config.transport().topics().subscribe().api();
+        List< Request >            sent    = new ArrayList<>( topics.size() );
+        for ( String topic : topics )
+        {
+            boolean                 command = topic.equals( cmdSpec.topic() );
+            CompletionStage< Void > answer;
+            try
+            {
+                mqtt.unsubscribe( topic );
+                answer = mqtt.subscribe( topic, command ? cmdSpec.qos() : apiSpec.qos(),
+                                         command ? this::onIncomingCommand : this::onIncomingApi );
+            }
+            catch ( RuntimeException e )
+            {
+                answer = CompletableFuture.failedFuture( e );
+            }
+            sent.add( new Request( onLink, topic, answer ) );
+        }
+        return sent;
+    }
+
+    /** Hears the answers to {@code sent} — outside {@link #inbound}: an
+     *  answer that is there already is handled at once, on this thread. */
+    private void listen( List< Request > sent )
+    {
+        for ( Request request : sent )
+        {
+            request.answer().whenComplete( ( ok, failure ) -> answered( request.onLink(), request.topic(), failure ) );
+        }
+    }
+
+    /** The broker answered the request for {@code topic} made on the
+     *  connection numbered {@code onLink} — or the request failed. */
+    private void answered( long onLink, String topic, Throwable failure )
+    {
+        MqttInboundChangedEvent change = null;
+        synchronized ( inbound )
+        {
+            if ( onLink != link || !linked )
+            {
+                return;         // the answer of a connection that is over
+            }
+            if ( failure == null )
+            {
+                boolean wasRefused      = refused.remove( topic ) != null;
+                boolean alreadyComplete = subscribedNow();
+                accepted.add( topic );
+                if ( wasRefused )
+                {
+                    LOG.infof( "The broker now accepts the subscription to '%s' — what is published there reaches loxmq again",
+                               topic );
+                }
+                if ( wasRefused || ( !alreadyComplete && subscribedNow() ) )
+                {
+                    change = new MqttInboundChangedEvent( Instant.now(), subscribedNow(), problemNow() );
+                }
+            }
+            else
+            {
+                if ( !mqtt.isConnected() )
+                {
+                    // The connection went away before the answer: nothing
+                    // was refused, and the next connection asks again.
+                    LOG.debugf( "Subscription to '%s' not answered — the connection to the broker has ended", topic );
+                    return;
+                }
+                Throwable cause = failure instanceof CompletionException && failure.getCause() != null
+                                  ? failure.getCause() : failure;
+                String    why   = LogText.reason( cause );
+                accepted.remove( topic );
+                String before = refused.put( topic, why );
+                if ( before == null )
+                {
+                    LOG.warnf( "No subscription to '%s' (%s): what is published there does not reach loxmq, although the "
+                               + "connection to the broker is open. Check what the broker allows this user on that topic "
+                               + "(subscribe / read). loxmq asks again every %s.",
+                               topic, why, retryInterval );
+                }
+                planRetry( onLink );
+                if ( !why.equals( before ) )
+                {
+                    change = new MqttInboundChangedEvent( Instant.now(), false, problemNow() );
+                }
+            }
+        }
+        if ( change != null )
+        {
+            try
+            {
+                inboundChanged.fire( change );
+            }
+            catch ( RuntimeException e )
+            {
+                LOG.warnf( "Telling that the inbound subscriptions changed failed: %s", LogText.reason( e ) );
+            }
+        }
+    }
+
+    /** Plans one more request for what was not obtained — unless one is
+     *  planned already. Caller holds {@link #inbound}. */
+    private void planRetry( long onLink )
+    {
+        if ( retry != null && !retry.isDone() )
+        {
+            return;
+        }
+        try
+        {
+            retry = timer.schedule( () -> askAgain( onLink ), retryInterval.toMillis(), TimeUnit.MILLISECONDS );
+        }
+        catch ( RejectedExecutionException e )
+        {
+            LOG.debug( "No more request for the inbound subscriptions: loxmq is stopping" );
+        }
+    }
+
+    /** Caller holds {@link #inbound}. */
+    private void cancelRetry()
+    {
+        if ( retry != null )
+        {
+            retry.cancel( false );
+            retry = null;
+        }
+    }
+
+    /**
+     * Run by the timer: asks again for every subscription that was not
+     * obtained, if the connection it was planned on is still there. Lets
+     * nothing escape.
+     *
+     * <p>A task of a connection that is over touches nothing — no request,
+     * and not {@link #retry} either: a task that has started can no longer be
+     * cancelled, and by the time it gets the lock {@code retry} may refer to
+     * the timer of the new connection. Cleared there, it let the new
+     * connection plan a second timer (its next refusal found none) — and the
+     * refused topics were asked for twice per interval from then on. Only a
+     * task of the connection in place clears it, and it clears its own
+     * reference: one connection plans one task at a time.
+     */
+    private void askAgain( long onLink )
+    {
+        try
+        {
+            List< Request > sent;
+            synchronized ( inbound )
+            {
+                if ( onLink != link || !linked )
+                {
+                    return;     // that connection is over: its task touches nothing of another one
+                }
+                // Cleared before the requests go out: the refusals they bring plan the next round.
+                retry = null;
+                sent = send( onLink, List.copyOf( refused.keySet() ) );
+            }
+            listen( sent );
+        }
+        catch ( RuntimeException e )
+        {
+            LOG.warnf( "Asking the broker again for the inbound subscriptions failed: %s", LogText.reason( e ) );
+        }
     }
 
     /** MQTT handler for the command topic. Runs on a HiveMQ worker

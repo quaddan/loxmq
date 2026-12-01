@@ -494,6 +494,17 @@
                         {/if}
                         {#if mqttStateSince}<span class="meta checked-chip"><span data-i18n="dashboard.session.since">since</span> {mqttStateSince}</span>{/if}
                     </dd>
+                    <!-- A connection that is open says nothing of its
+                         subscriptions: a broker can refuse the one to the
+                         command topics and keep the connection. -->
+                    <dt data-i18n="dashboard.status.commandsSubscribed">Subscribed to commands</dt> <dd>
+                        {#if commandsSubscribed}
+                            <span class="badge up" data-i18n="users.option.yes">YES</span>
+                        {#else}
+                            <span class="badge down" data-i18n="users.option.no">NO</span>
+                            {#if commandsProblem}<span class="meta">{commandsProblem}</span>{/if}
+                        {/if}
+                    </dd>
                 </dl>
 
                 <hr>

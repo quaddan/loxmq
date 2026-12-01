@@ -9,6 +9,58 @@ and this project adheres to [Semantic Versioning 2.0](https://semver.org/spec/v2
 
 ## [Unreleased]
 
+## [1.3.1] - 2026-12-01
+
+> **Upgrading from 1.3.0: replacing the program is enough** — the service file
+> has not changed. Coming from an earlier version, install the service file of
+> this release too (the notes of 1.3.0 say why).
+
+### New
+
+- **The dashboard says whether commands can arrive.** A broker can accept the
+  connection of loxmq and refuse its subscription to the command topics (an
+  access rule). The MQTT panel now shows **Subscribed to commands**, with the
+  answer of the broker when it refused; `GET /api/v1/transport/status` adds
+  `commandsSubscribed` (and `commandsProblem` when the broker refused).
+- New setting `loxone.transport.topics.subscribe.retry-interval` (default
+  30 seconds): how long loxmq waits before it asks the broker again.
+
+### Changed
+
+- **`/q/health/ready` is `UP` only when the command topics are subscribed
+  too** (new check `mqtt-commands`): a tool that watches it now sees a refused
+  subscription.
+
+### Fixed
+
+- **A subscription the broker refused was not asked for again** on the same
+  connection: commands stayed lost until loxmq reconnected to the broker, even
+  once the rule was corrected, and only one line of the log said so. loxmq now
+  asks again every 30 seconds, and says so on the dashboard and in
+  `/q/health/ready`.
+- **An old attempt to connect to the Miniserver could cut the new
+  connection.** After a disconnect and a connect in quick succession, an
+  attempt that was held up could drop the connection of the newer one, or
+  change its encryption key. Such an attempt now opens nothing and changes
+  nothing.
+
+### Documentation
+
+- RUNBOOK (3.11) and FAQ: commands that never reach loxmq — a subscription the
+  broker refuses, or a broker that accepts it and delivers nothing (a
+  Mosquitto access file without read access).
+- CONFIGURATION, INSTALL, ADMIN, ARCHITECTURE and README: the subscription to
+  the command topics. The README lists four things to have at hand, not three.
+
+### Maintenance
+
+- New tests: a real broker that refuses the subscription to the command topics
+  and accepts it once its rule is corrected; a broker that comes back at the
+  very moment a request goes out; an attempt to connect to the Miniserver held
+  up while a newer one takes its place.
+- A test that failed now and then on the build server no longer depends on
+  when a background task writes to the log.
+
 ## [1.3.0] - 2026-11-30
 
 > **Upgrading an existing service installation: install the new service file too.**
@@ -731,7 +783,8 @@ Build and development:
 - `README.md` — Docker Pulls badge; the Docker section points at Docker
   Hub. `INSTALL.md` §8 — same registry switch and measured sizes.
 
-[Unreleased]: https://github.com/quaddan/loxmq/compare/v1.3.0...HEAD
+[Unreleased]: https://github.com/quaddan/loxmq/compare/v1.3.1...HEAD
+[1.3.1]: https://github.com/quaddan/loxmq/compare/v1.3.0...v1.3.1
 [1.3.0]: https://github.com/quaddan/loxmq/compare/v1.2.1...v1.3.0
 [1.2.1]: https://github.com/quaddan/loxmq/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/quaddan/loxmq/compare/v1.1.0...v1.2.0

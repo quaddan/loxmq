@@ -273,12 +273,29 @@ public class JdkMiniserverWebSocket implements MiniserverWebSocket
      * socket is still there, then make the returned adapter the current one.
      * Package-private so the "opened too late" guard can be unit-tested
      * without a real server.
+     *
+     * <p>Refused — nothing is touched — when the attempt of {@code listener}
+     * has ended meanwhile. The thread of an attempt can be held up between
+     * the moment the session decided to connect and this call; an operator
+     * disconnect and a new connect may have happened in between, and the
+     * socket in place is then the one of the NEWER attempt. The question is
+     * asked under the monitor every connect goes through: an attempt is
+     * marked as ended before its successor comes here, so either this call
+     * sees it, or the successor has not bound yet and will replace what this
+     * call sets up.
+     *
+     * @throws SessionException when the attempt of {@code listener} is over
      */
     JdkAdapter bind( Listener listener )
     {
         JdkAdapter adapter = new JdkAdapter( listener );
         synchronized ( this )
         {
+            if ( !listener.stillWanted() )
+            {
+                LOG.debug( "WS connect for an attempt that has ended meanwhile — nothing opened, nothing touched" );
+                throw new SessionException( "WS connect given up: the attempt it was for has ended meanwhile" );
+            }
             stopLineWatch();
             abortLingeringSocket();
             current = adapter;

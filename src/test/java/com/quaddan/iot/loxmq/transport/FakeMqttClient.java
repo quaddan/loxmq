@@ -7,9 +7,13 @@ package com.quaddan.iot.loxmq.transport;
 
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Predicate;
 
 /**
  * In-memory {@link MqttClient} for tests — captures every publish + every
@@ -46,6 +50,16 @@ public class FakeMqttClient extends HiveMqClient
     {
     }
 
+    /** A request — {@code SUBSCRIBE} or {@code UNSUBSCRIBE} — as the "broker"
+     *  received it, with the name of the thread that made it. */
+    public record Sent(String kind, String topicFilter, String thread)
+    {
+    }
+
+    private record NextRequestHook(Predicate< Thread > on, Runnable run)
+    {
+    }
+
     private final AtomicBoolean                     connected       = new AtomicBoolean( false );
     private final List< Publish >                   publishes       = new CopyOnWriteArrayList<>();
     private final List< Publish >                   waited          = new CopyOnWriteArrayList<>();
@@ -58,6 +72,15 @@ public class FakeMqttClient extends HiveMqClient
     /** Captured per-topic handlers — useful when a test wants to inject a
      *  fake inbound MQTT message and verify the subscriber's behaviour. */
     private final Map< String, MqttMessageHandler > handlersByTopic = new ConcurrentHashMap<>();
+    /** When set, a request for a subscription gets no answer until
+     *  {@link #failHeldSubscriptions} — a broker that takes its time. */
+    public volatile boolean                         holdAnswers;
+    private final List< CompletableFuture< Void > > held            = new CopyOnWriteArrayList<>();
+    /** Every request, in the order the "broker" received them. */
+    private final List< Sent >                      requests        = new CopyOnWriteArrayList<>();
+    private final AtomicReference< NextRequestHook > nextRequestHook = new AtomicReference<>();
+    /** The topic filters whose subscription the "broker" refuses, and why. */
+    private final Map< String, String >             refusals        = new ConcurrentHashMap<>();
 
     @Override
     public void connect()
@@ -103,11 +126,96 @@ public class FakeMqttClient extends HiveMqClient
         return List.copyOf( waited );
     }
 
+    /** Every request is recorded, accepted or not. A topic filter named with
+     *  {@link #refuseSubscriptionsTo} is refused as a broker refuses: the
+     *  answer fails, nothing is delivered, the connection stays. */
     @Override
-    public void subscribe( String topicFilter, int qos, MqttMessageHandler handler )
+    public CompletionStage< Void > subscribe( String topicFilter, int qos, MqttMessageHandler handler )
     {
+        received( "SUBSCRIBE", topicFilter );
         subscriptions.add( new Subscription( topicFilter, qos, handler ) );
+        if ( holdAnswers )
+        {
+            CompletableFuture< Void > answer = new CompletableFuture<>();
+            held.add( answer );
+            return answer;
+        }
+        String refusal = refusals.get( topicFilter );
+        if ( refusal != null )
+        {
+            return CompletableFuture.failedFuture( new TransportException( refusal ) );
+        }
         handlersByTopic.put( topicFilter, handler );
+        return CompletableFuture.completedFuture( null );
+    }
+
+    /** From now on the broker refuses the subscription to {@code topicFilter}, with this reason. */
+    public void refuseSubscriptionsTo( String topicFilter, String reason )
+    {
+        refusals.put( topicFilter, reason );
+    }
+
+    /** The broker accepts the subscription to {@code topicFilter} again. */
+    public void acceptSubscriptionsTo( String topicFilter )
+    {
+        refusals.remove( topicFilter );
+    }
+
+    /** The broker answers the OLDEST request it was keeping ({@link #holdAnswers}), and that one
+     *  only: it fails, with this reason. */
+    public void failOneHeldSubscription( String reason )
+    {
+        held.remove( 0 ).completeExceptionally( new TransportException( reason ) );
+    }
+
+    /** The broker answers the requests it was keeping ({@link #holdAnswers}): they fail, with this reason. */
+    public void failHeldSubscriptions( String reason )
+    {
+        for ( CompletableFuture< Void > answer : held )
+        {
+            answer.completeExceptionally( new TransportException( reason ) );
+        }
+        held.clear();
+    }
+
+    /**
+     * Runs {@code run} at the entry of the next request — subscribe or
+     * unsubscribe — made on a thread that {@code on} accepts, before the
+     * request is received; once. Lets a test make something happen at the
+     * very moment a request goes out.
+     */
+    public void beforeNextRequestOn( Predicate< Thread > on, Runnable run )
+    {
+        nextRequestHook.set( new NextRequestHook( on, run ) );
+    }
+
+    private void received( String kind, String topicFilter )
+    {
+        NextRequestHook hook = nextRequestHook.get();
+        if ( hook != null && hook.on().test( Thread.currentThread() ) && nextRequestHook.compareAndSet( hook, null ) )
+        {
+            hook.run().run();
+        }
+        requests.add( new Sent( kind, topicFilter, Thread.currentThread().getName() ) );
+    }
+
+    /** Every request, in the order the "broker" received them. */
+    public List< Sent > requests()
+    {
+        return List.copyOf( requests );
+    }
+
+    /** {@code true} when the "broker" holds a subscription to {@code topicFilter}:
+     *  what is published there is delivered. */
+    public boolean holds( String topicFilter )
+    {
+        return handlersByTopic.containsKey( topicFilter );
+    }
+
+    /** How many times the subscription to {@code topicFilter} was asked for. */
+    public long requestsFor( String topicFilter )
+    {
+        return subscriptions.stream().filter( s -> s.topicFilter().equals( topicFilter ) ).count();
     }
 
     /** Drop the per-topic handler. Tests can assert that the subscriber
@@ -121,6 +229,7 @@ public class FakeMqttClient extends HiveMqClient
     @Override
     public void unsubscribe( String topicFilter )
     {
+        received( "UNSUBSCRIBE", topicFilter );
         unsubscribes.add( topicFilter );
         handlersByTopic.remove( topicFilter );
     }

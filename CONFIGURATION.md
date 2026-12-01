@@ -260,6 +260,7 @@ Root + QoS, plus the Will and every publish/subscribe endpoint. All topic paths 
 | `…topics.publish.weather-states` | `{root}/{app.id}/states/type_7` (retain) | Weather states (type 7). |
 | `…topics.subscribe.command` | `{root}/{app.id}/command` | Inbound command subscription. |
 | `…topics.subscribe.api` | `{root}/{app.id}/api` | Inbound API-connector subscription. |
+| `…topics.subscribe.retry-interval` | `PT30S` | When the broker refuses one of these two subscriptions (an access rule, most of the time), loxmq asks again after this long, for as long as the connection lasts. A new connection asks at once. |
 
 Each publish entry also has `.qos` (default `{topics.qos}`) and `.retain`; each
 subscribe entry has `.qos`. Values shown are the base-YAML defaults.

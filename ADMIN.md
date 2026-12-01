@@ -24,7 +24,9 @@ The dashboard answers one question: *is everything connected?*
 - **Miniserver** — the state of the connection (`RUNNING` means all good), the
   Miniserver identity, the access token and when it will next be renewed, and
   the response time of the last keep-alive.
-- **MQTT** — whether the broker is connected, and since when.
+- **MQTT** — whether the broker is connected, and since when; whether loxmq is
+  subscribed to the command topics — when the broker refuses, its answer is
+  shown next to it, and commands cannot arrive.
 - **SD card** and **firmware** — the result of the last check, with a button to
   run each check again now. The firmware check asks Loxone's update server on
   the internet; it runs at each connection to the Miniserver unless you set

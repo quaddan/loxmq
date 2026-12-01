@@ -44,7 +44,7 @@ below.
 # 1. Is the service running, and not restarting in a loop?
 systemctl status loxmq-native --no-pager
 
-# 2. Does loxmq consider itself ready (Miniserver AND broker connected)?
+# 2. Does loxmq consider itself ready (Miniserver AND broker connected, command topics subscribed)?
 curl -ks https://localhost:8443/q/health/ready | jq
 
 # 3. The full picture: session.state should be "RUNNING", broker.connected true.
@@ -465,8 +465,33 @@ redirection from port 8080 to 8443.
 ### 3.11 Commands sent on MQTT do not reach the Miniserver
 
 Symptoms: a tool (Home Assistant…) publishes on `…/command` or `…/api` but the
-device does not move; `commands.log` shows the command dropped.
+device does not move.
 
+**First: does the command reach loxmq at all?** When `commands.log` has no
+line for it, it did not, and the broker holds the reason:
+
+- **The broker refused the subscription.** The connection is up and states are
+  published, but loxmq is not subscribed to the command topics: the access
+  rules of the broker do not let its user subscribe there. `/q/health/ready`
+  reports `mqtt-commands` `DOWN` with the answer of the broker
+  (`NOT_AUTHORIZED` most of the time), the dashboard shows **Subscribed to
+  commands: NO**, and `warn.log` has a line starting with `No subscription to`.
+  Let the user subscribe to `iot/loxmq/<app-id>/command` and `…/api` on the
+  broker: loxmq asks again every 30 seconds
+  (`loxone.transport.topics.subscribe.retry-interval`) and the commands
+  arrive — no restart needed.
+- **The broker accepted the subscription and delivers nothing.** A Mosquitto
+  access file (`acl_file`) that gives the user `write` but not `read` on these
+  topics does that: there is no refusal, so nothing loxmq can see —
+  `mqtt-commands` stays `UP`. Give the user `readwrite` on
+  `iot/loxmq/<app-id>/#`.
+
+```bash
+curl -ks https://localhost:8443/q/health/ready | jq '.checks[] | select(.name == "mqtt-commands")'
+journalctl -u loxmq-native -g 'No subscription to' --since '-1h'
+```
+
+When the command does reach loxmq, `commands.log` says what became of it.
 A command can be dropped on purpose, for several reasons. `commands.log` says
 which one; each of them is also counted in
 `binding_mqtt_inbound_dropped_messages_total{reason=…}`:
@@ -782,7 +807,7 @@ Each page is described in [ADMIN.md](./ADMIN.md).
 
 | Address           | Purpose                                              |
 |-------------------|------------------------------------------------------|
-| `/q/health/ready` | "Is everything connected?" (Miniserver and broker)   |
+| `/q/health/ready` | "Is everything connected?" (Miniserver, broker, command topics) |
 | `/q/health/live`  | "Is the program running?"                            |
 | `/q/metrics`      | The counters                                         |
 | `/q/swagger-ui`   | The whole REST API, with every call and its answers  |

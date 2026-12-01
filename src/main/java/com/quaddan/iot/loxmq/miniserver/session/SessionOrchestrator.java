@@ -431,7 +431,8 @@ public class SessionOrchestrator
             }
         }
 
-        Attempt attempt = new Attempt();
+        Attempt          attempt    = new Attempt();
+        RuntimeException keyFailure = null;
         synchronized ( lifecycleLock )
         {
             if ( shuttingDown )
@@ -481,17 +482,34 @@ public class SessionOrchestrator
                 reconnectScheduler.reset();
                 loginRefusals = 0;
             }
+            // A fresh AES key, IV and salt for this connection (the Miniserver
+            // learns them through the keyexchange sent from onOpen). HERE,
+            // where the attempt takes over, and not after the lock: the key
+            // is one for the whole program, and the thread of an attempt that
+            // is held up after this point would otherwise replace the key of
+            // the attempt that has taken over meanwhile. No I/O: random
+            // numbers only.
+            try
+            {
+                crypto.renewSessionKey();
+            }
+            catch ( RuntimeException e )
+            {
+                keyFailure = e;
+            }
             tracker.transition( SessionState.CONNECTING );
             armDeadline( attempt );
         }
 
         try
         {
-            // A fresh AES key, IV and salt for this connection (the Miniserver
-            // learns them through the keyexchange sent from onOpen).
-            crypto.renewSessionKey();
+            if ( keyFailure != null )
+            {
+                throw keyFailure;
+            }
             // onOpen fires from inside connect() and continues the handshake;
-            // the future completes asynchronously.
+            // the future completes asynchronously. The transport opens
+            // nothing for an attempt that has ended meanwhile (stillWanted).
             webSocket.connect( uri, attempt );
         }
         catch ( RuntimeException e )
@@ -1148,6 +1166,18 @@ public class SessionOrchestrator
         }
 
         // ---------- WebSocket callbacks ----------
+
+        /**
+         * Asked by the transport before it opens a connection for this
+         * attempt: once the attempt is over — stopped by the operator,
+         * replaced, lost — a connect that comes late must open nothing and
+         * leave the connection of the newer attempt alone.
+         */
+        @Override
+        public boolean stillWanted()
+        {
+            return outcome == Outcome.OPEN;
+        }
 
         @Override
         public void onOpen()

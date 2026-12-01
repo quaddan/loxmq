@@ -846,3 +846,7 @@ loxone:
         api:
           topic: ${loxone.transport.topics.root}/${loxone.miniserver.app.id}/api
           qos: ${loxone.transport.topics.qos}
+        # When the broker refuses one of these two subscriptions (an access
+        # rule, most of the time) loxmq asks again after this long, for as
+        # long as it is refused. The connection stays open meanwhile.
+        retry-interval: PT30S

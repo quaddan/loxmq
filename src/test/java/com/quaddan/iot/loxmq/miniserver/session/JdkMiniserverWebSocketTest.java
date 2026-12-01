@@ -232,6 +232,39 @@ class JdkMiniserverWebSocketTest
         assertThat( ws.socket ).isNull();
     }
 
+    @Test
+    @DisplayName( "bind() for an attempt that has ended meanwhile ⇒ refused, and the connection in place — the one of a newer attempt — is left alone: socket, owner, line watch" )
+    void bindForAnAttemptThatHasEnded_leavesTheConnectionInPlace()
+    {
+        JdkMiniserverWebSocket ws    = new JdkMiniserverWebSocket();
+        ws.silenceLimits( Duration.ofSeconds( 20 ), Duration.ofSeconds( 60 ) );
+        RecordingListener      newer = new RecordingListener();
+        FakeWebSocket          live  = new FakeWebSocket();
+        ws.bind( newer ).onOpen( live );
+        ws.watchSilence( newer );
+        try
+        {
+            // The thread of an older attempt reaches the transport only now:
+            // the operator has disconnected and connected again meanwhile.
+            RecordingListener ended = new RecordingListener();
+            ended.wanted = false;
+
+            assertThatThrownBy( () -> ws.bind( ended ) )
+                    .isInstanceOf( SessionException.class )
+                    .hasMessageContaining( "ended meanwhile" );
+
+            assertThat( live.aborted ).as( "the connection of the newer attempt was not dropped" ).isFalse();
+            assertThat( ws.socket ).isSameAs( live );
+            assertThat( ws.lineWatched() ).as( "its line is still watched" ).isTrue();
+            ws.sendText( newer, "still its connection" );
+            assertThat( live.sent ).containsExactly( "still its connection" );
+        }
+        finally
+        {
+            ws.abort( newer );          // ends the watch
+        }
+    }
+
     // ==========================================================================
     //  An action meant for one connection never lands on the next one
     // ==========================================================================
@@ -589,6 +622,10 @@ class JdkMiniserverWebSocketTest
     {
         int                   opened     = 0;
         final List< Integer > closeCodes = new CopyOnWriteArrayList<>();
+        /** What the attempt of this listener answers to the transport. */
+        volatile boolean      wanted     = true;
+
+        @Override public boolean stillWanted() { return wanted; }
 
         @Override public void onOpen() { opened++; }
 

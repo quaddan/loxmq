@@ -257,6 +257,7 @@
             'dashboard.refreshingIn':            'Rafraîchissement du tableau de bord dans {seconds} s…',
             'dashboard.stateChanged':            'État modifié ({reason}) — rafraîchissement…',
             'dashboard.status.connected':    'Connecté',
+            'dashboard.status.commandsSubscribed': 'Abonné aux commandes',
 
             // ============================================================
             //  Clés complémentaires pour /users /states /logs /dashboard
@@ -745,6 +746,7 @@
             'dashboard.refreshingIn':            'Refreshing dashboard in {seconds}s…',
             'dashboard.stateChanged':            'State changed ({reason}) — refreshing…',
             'dashboard.status.connected':    'Connected',
+            'dashboard.status.commandsSubscribed': 'Subscribed to commands',
 
             // ============================================================
             //  Extra keys for /users /states /logs /dashboard
@@ -1218,6 +1220,7 @@
             'dashboard.refreshingIn':            'Übersicht wird in {seconds} s aktualisiert…',
             'dashboard.stateChanged':            'Zustand geändert ({reason}) — wird aktualisiert…',
             'dashboard.status.connected':    'Verbunden',
+            'dashboard.status.commandsSubscribed': 'Befehle abonniert',
 
             // ============================================================
             //  Zusätzliche Schlüssel für /users /states /logs /dashboard

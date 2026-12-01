@@ -19,6 +19,7 @@ import com.quaddan.iot.loxmq.miniserver.state.MiniserverState;
 import com.quaddan.iot.loxmq.miniserver.state.SdCardHealthService;
 import com.quaddan.iot.loxmq.miniserver.state.SdCardStatus;
 import com.quaddan.iot.loxmq.transport.MqttClient;
+import com.quaddan.iot.loxmq.transport.subscribe.CommandSubscriber;
 import io.quarkus.qute.CheckedTemplate;
 import io.quarkus.qute.TemplateInstance;
 import jakarta.inject.Inject;
@@ -71,6 +72,8 @@ public class DashboardResource
 
     @Inject
     MqttClient mqtt;
+    @Inject
+    CommandSubscriber commandSubscriber;
 
     @Inject
     KeepAliveScheduler keepAliveScheduler;
@@ -122,6 +125,8 @@ public class DashboardResource
                                                          String sessionStateSince,         // local time the state was entered
                                                          boolean brokerConnected,
                                                          String mqttStateSince,            // local time the MQTT state (connected/not) was entered
+                                                         boolean commandsSubscribed,       // the broker accepted the subscription to the command topics
+                                                         String commandsProblem,           // why it did not, "" otherwise
                                                          // Health panel
                                                          boolean keepaliveScheduled,
                                                          Optional< Long > lastKeepaliveRttMs,
@@ -206,6 +211,8 @@ public class DashboardResource
                                     DashboardTemplateExtensions.formatLocal( sessionTracker.stateChangedAt() ),
                                     mqtt.isConnected(),
                                     mqtt.stateChangedAt().map( DashboardTemplateExtensions::formatLocal ).orElse( "" ),
+                                    commandSubscriber.subscribed(),
+                                    commandSubscriber.problem().orElse( "" ),
                                     keepAliveScheduler.isScheduled(),
                                     keepAliveScheduler.lastRtt().map( d -> d.toMillis() ),
                                     rttBadgeClass( keepAliveScheduler.lastRtt().map( d -> d.toMillis() ).orElse( null ) ),

@@ -200,6 +200,15 @@ mosquitto_pub -h <broker> -p 1883 -u "<user>" -P "<password>" -t test -m hello -
 Also check that the user exists on the broker, that its access rules allow
 `iot/loxmq/<app-id>/#`, and that no other program uses the same app id.
 
+### Commands do not arrive although the broker is connected — "No subscription to …"
+
+The broker accepted loxmq but refuses its subscription to the command topics:
+its access rules do not let the user subscribe to `iot/loxmq/<app-id>/command`
+(and `…/api`). The dashboard shows **Subscribed to commands: NO** with the
+answer of the broker. Allow it on the broker: loxmq asks again every 30
+seconds, no restart needed. More in
+[RUNBOOK.md](./RUNBOOK.md#311-commands-sent-on-mqtt-do-not-reach-the-miniserver).
+
 ### The connection drops right after it is established
 
 Check that the broker really speaks MQTT v5 — loxmq does not fall back to

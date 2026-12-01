@@ -87,8 +87,15 @@ public interface MqttClient
      * executor. See {@link MqttMessageHandler} for the rationale
      * behind the 3-arg signature (broker's retained flag matters for
      * the inbound command topics — see {@code CommandSubscriber}).
+     *
+     * @return completes when the broker has accepted the subscription;
+     *         completes exceptionally — a {@link TransportException} whose
+     *         message says why — when the broker refused it or when the
+     *         request did not get through. A connection that is open says
+     *         nothing about its subscriptions: a caller that needs the
+     *         messages must look at this answer.
      */
-    void subscribe( String topicFilter, int qos, MqttMessageHandler handler );
+    java.util.concurrent.CompletionStage< Void > subscribe( String topicFilter, int qos, MqttMessageHandler handler );
 
     /**
      * Unsubscribe from {@code topicFilter}. Tolerant : a no-op if the

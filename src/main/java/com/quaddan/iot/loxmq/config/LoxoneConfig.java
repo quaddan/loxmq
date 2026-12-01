@@ -1281,6 +1281,18 @@ public interface LoxoneConfig
                 @NotNull
                 @Valid
                 SubscribeSpec api();
+
+                /**
+                 * How long loxmq waits before it asks the broker again for
+                 * a subscription the broker refused (an access rule that
+                 * does not let this user subscribe, most of the time). The
+                 * connection stays open meanwhile, and the commands do not
+                 * arrive. A new connection to the broker asks at once,
+                 * whatever this says.
+                 */
+                @NotNull
+                @WithDefault( "PT30S" )
+                Duration retryInterval();
             }
         }
     }

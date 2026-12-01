@@ -1765,6 +1765,130 @@ class SessionOrchestratorTest
     }
 
     // ==========================================================================
+    //  An attempt that is held up and replaced meanwhile
+    //
+    //  The thread of an attempt leaves the session's lock before it opens the
+    //  WebSocket (no lock is held during I/O). Held up there, it can arrive at
+    //  the transport after the operator has disconnected and connected again:
+    //  it must then open nothing, touch nothing, and change no key.
+    // ==========================================================================
+
+    @Test
+    @DisplayName( "an attempt held up before it opens its WebSocket and replaced meanwhile ⇒ its late connect opens nothing and leaves the newer session alone" )
+    void attemptReplacedBeforeItOpened_leavesTheNewerSessionAlone()
+    {
+        queueHandshakeReplies();            // for the newer attempt: the first one never opens
+        java.util.concurrent.atomic.AtomicBoolean       firstConnect = new java.util.concurrent.atomic.AtomicBoolean( true );
+        AtomicReference< MiniserverWebSocket.Listener > newer        = new AtomicReference<>();
+        fakeWs.beforeConnect = () ->
+        {
+            if ( !firstConnect.compareAndSet( true, false ) )
+            {
+                return;
+            }
+            // The thread of the first attempt is here: out of the session's
+            // lock, not yet at the transport. The operator disconnects and
+            // connects again — a whole session is established meanwhile.
+            orchestrator.disconnect( "operator" );
+            orchestrator.connectAndWait( 5 );
+            newer.set( fakeWs.listener() );
+        };
+
+        CompletableFuture< MiniserverToken > first = orchestrator.connect();
+
+        assertThat( first ).isCompletedExceptionally();
+        assertThat( newer.get() ).isNotNull();
+        assertThat( tracker.state() ).isEqualTo( SessionState.RUNNING );
+        assertThat( fakeWs.listener() ).as( "the transport still belongs to the newer attempt" ).isSameAs( newer.get() );
+        assertThat( fakeWs.isOpen() ).as( "its connection was not dropped" ).isTrue();
+        assertThat( fakeWs.closeReasons ).as( "nothing was closed or aborted" ).isEmpty();
+        assertThat( reconnectScheduler.isReconnectPending() ).isFalse();
+
+        // …and that session still works.
+        int before = fakeWs.outboundFrames().size();
+        assertThat( commandSender.sendCommand( "uuid-1", "on" ) ).isEqualTo( CommandSender.SendResult.SENT );
+        assertThat( fakeWs.outboundFrames() ).hasSize( before + 1 );
+    }
+
+    @Test
+    @DisplayName( "the session key is renewed where the attempt takes over ⇒ an attempt held up afterwards never replaces the key of the session that took its place" )
+    void attemptReplacedBeforeItOpened_doesNotReplaceTheKeyOfTheNewerSession() throws Exception
+    {
+        queueHandshakeReplies();            // for the newer attempt
+        Thread testThread = Thread.currentThread();
+        Thread operator   = new Thread( () ->
+        {
+            orchestrator.disconnect( "operator" );
+            orchestrator.connectAndWait( 5 );
+        }, "test-operator" );
+        java.util.concurrent.atomic.AtomicBoolean firstRenewal = new java.util.concurrent.atomic.AtomicBoolean( true );
+        QuarkusMock.installMockForType( cryptoWhoseRenewalFirstRuns( () ->
+        {
+            if ( firstRenewal.compareAndSet( true, false ) )
+            {
+                // The key of the first attempt is about to be renewed. On
+                // another thread the operator disconnects and connects again
+                // right now, and is given a second to get through. Where the
+                // attempt takes over, nobody gets in.
+                operator.start();
+                try { operator.join( 1_000 ); }
+                catch ( InterruptedException e ) { Thread.currentThread().interrupt(); }
+            }
+        } ), LoxoneCryptoService.class );
+        // The thread of the first attempt reaches the transport only once the
+        // operator is done.
+        fakeWs.beforeConnect = () ->
+        {
+            if ( Thread.currentThread() == testThread )
+            {
+                try { operator.join( 10_000 ); }
+                catch ( InterruptedException e ) { Thread.currentThread().interrupt(); }
+            }
+        };
+
+        orchestrator.connect();             // the first attempt, on this thread
+        operator.join( 10_000 );
+
+        assertThat( operator.isAlive() ).isFalse();
+        assertThat( tracker.state() ).isEqualTo( SessionState.RUNNING );
+        // The first attempt never opened: the first frame is the keyexchange
+        // of the session that runs.
+        String announced = sessionKeyOf( fakeWs.outboundFrames().get( 0 ) );
+        String inPlace   = sessionKeyOf( "jdev/sys/keyexchange/" + crypto.wrappedSessionKey() );
+        assertThat( inPlace ).as( "the key in place is the one the running session gave the Miniserver" )
+                             .isEqualTo( announced );
+    }
+
+    /**
+     * A crypto service in the state of the real one — public key, settings —
+     * whose key renewal first runs {@code before}. The hook runs outside the
+     * monitor of the service (the renewal itself takes it): another thread
+     * can renew meanwhile, as it could between two statements of the program.
+     */
+    private LoxoneCryptoService cryptoWhoseRenewalFirstRuns( Runnable before ) throws Exception
+    {
+        LoxoneCryptoService real   = io.quarkus.arc.ClientProxy.unwrap( crypto );
+        LoxoneCryptoService hooked = new LoxoneCryptoService()
+        {
+            @Override
+            public void renewSessionKey()
+            {
+                before.run();
+                super.renewSessionKey();
+            }
+        };
+        for ( java.lang.reflect.Field field : LoxoneCryptoService.class.getDeclaredFields() )
+        {
+            if ( !java.lang.reflect.Modifier.isStatic( field.getModifiers() ) )
+            {
+                field.setAccessible( true );
+                field.set( hooked, field.get( real ) );
+            }
+        }
+        return hooked;
+    }
+
+    // ==========================================================================
     //  One encryption key per connection
     // ==========================================================================
 
@@ -2177,6 +2301,11 @@ class SessionOrchestratorTest
         volatile         byte[]                          nextTextHeader;
         /** The listeners the transport was asked to watch the line for, in order. */
         final            java.util.List< Listener >      watched      = new java.util.concurrent.CopyOnWriteArrayList<>();
+        /** Run at the entry of every {@code connect()}, on the thread that
+         *  calls it, before anything else: the moment between the decision of
+         *  the session to connect and the arrival of its thread at the
+         *  transport. */
+        volatile         Runnable                        beforeConnect;
 
         void queueReply( String reply )
         {
@@ -2191,6 +2320,16 @@ class SessionOrchestratorTest
         @Override
         public void connect( URI uri, Listener listener )
         {
+            Runnable hook = beforeConnect;
+            if ( hook != null )
+            {
+                hook.run();
+            }
+            // Same rule as the real transport (bind): for an attempt that has
+            // ended meanwhile nothing is opened, and what is in place — the
+            // connection of a newer attempt — is not touched.
+            if ( !listener.stillWanted() )
+            { throw new SessionException( "fake WS: the attempt has ended meanwhile" ); }
             listenerRef.set( listener );
             if ( deferOpen )
             {
