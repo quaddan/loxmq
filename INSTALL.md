@@ -48,7 +48,7 @@ Every version tag publishes ready-to-run assets on its **GitHub Release**
 (`https://github.com/quaddan/loxmq/releases`). Grab them and check the checksums:
 
 ```bash
-V=1.3.1                                         # the release you want
+V=1.4.0                                         # the release you want
 base="https://github.com/quaddan/loxmq/releases/download/v$V"
 curl -fLO "$base/loxmq-$V-linux-amd64"          # native binary, prod profile baked in
 curl -fLO "$base/env.example"                   # configuration template
@@ -312,7 +312,7 @@ than a second, uses ~50–80 MB RSS and is fully standalone (no JVM required).
             -Dquarkus.native.container-build=true -DskipTests
 ```
 
-Binary: `target/loxmq-1.3.1-runner` (~94 MB). See **[NATIVE.md](./NATIVE.md)**
+Binary: `target/loxmq-1.4.0-runner` (~94 MB). See **[NATIVE.md](./NATIVE.md)**
 for details.
 
 > For a **production** image, build with `-Dquarkus.profile=prod` so the
@@ -324,10 +324,10 @@ for details.
 
 ```bash
 # Launch directly (no JVM):
-./target/loxmq-1.3.1-runner -Dquarkus.profile=dev
+./target/loxmq-1.4.0-runner -Dquarkus.profile=dev
 
 # Smoke test without contacting a real Miniserver (no auto bootstrap):
-./target/loxmq-1.3.1-runner -Dquarkus.profile=dev -Dloxone.boot.auto-start=false
+./target/loxmq-1.4.0-runner -Dquarkus.profile=dev -Dloxone.boot.auto-start=false
 ```
 
 Environment variables (`source .env`) and `-D…` properties are honoured
@@ -381,21 +381,22 @@ Everything the service reads or writes, and who owns it:
 | `/etc/loxmq/env`                  | profile + secrets + host overrides (env file)     | `root:loxmq` `0640`  |
 | `/var/lib/loxmq/logs/`            | rotated logs (`application.log`, `audit.log`, …)  | `loxmq:loxmq` `0750` |
 | `/var/lib/loxmq/cache/`           | LoxAPP3 structure cache (`<app.id>/…`)            | `loxmq:loxmq` `0750` |
+| `/var/lib/loxmq/data/`            | Home Assistant selection (`<app.id>/…`) — back it up | `loxmq:loxmq` `0750` |
 
 > **Why `/var/lib/loxmq` and not `/opt/loxmq` for data:** the unit runs
 > under `ProtectSystem=strict` with `WorkingDirectory=/opt/loxmq` read-only.
 > The only writable tree is `/var/lib/loxmq`, so the unit sets
-> `LOG_DIR=/var/lib/loxmq/logs` and `CACHE_DIR=/var/lib/loxmq/cache`. Leave
-> those as-is.
+> `LOG_DIR=/var/lib/loxmq/logs`, `CACHE_DIR=/var/lib/loxmq/cache` and
+> `LOXMQ_DATA_DIR=/var/lib/loxmq/data`. Leave those as-is.
 
 ### 7.2 Create the service user and directories
 
 ```bash
-# System user, no shell, no home — owns the binary, logs and cache.
+# System user, no shell, no home — owns the binary, logs, cache and data.
 sudo adduser --system --group --no-create-home loxmq
 
 sudo install -d -o loxmq -g loxmq -m 0750 /opt/loxmq /var/lib/loxmq \
-     /var/lib/loxmq/logs /var/lib/loxmq/cache
+     /var/lib/loxmq/logs /var/lib/loxmq/cache /var/lib/loxmq/data
 sudo install -d -o root  -g loxmq -m 0750 /opt/loxmq/certs /etc/loxmq
 ```
 
@@ -455,7 +456,7 @@ sudo chown root:loxmq /etc/loxmq/env && sudo chmod 0640 /etc/loxmq/env
 
 ```bash
 # Native binary, built with the prod profile (§5.1 with -Dquarkus.profile=prod):
-sudo install -o loxmq -g loxmq -m 0755 target/loxmq-1.3.1-runner /opt/loxmq/loxmq
+sudo install -o loxmq -g loxmq -m 0755 target/loxmq-1.4.0-runner /opt/loxmq/loxmq
 
 # systemd unit (native shown; use loxmq-jvm.service for the fast-jar):
 sudo cp service/loxmq-native.service /etc/systemd/system/
@@ -522,12 +523,12 @@ cp .env.example .env
 $EDITOR .env                              # set LOXONE_MINISERVER_APP_ID (uuidgen), hosts, creds
 
 # 2. CERTS — prod serves HTTPS, so provide your cert + key (see §7.3).
-mkdir -p certs logs cache config
+mkdir -p certs logs cache data config
 cp /path/to/fullchain.pem /path/to/privkey.pem certs/
 # The container runs as uid/gid 185 — the PEM files must be readable by it:
 chmod 0644 certs/fullchain.pem && chmod 0640 certs/privkey.pem
 sudo chown 0:185 certs/privkey.pem
-sudo chown -R 185:185 logs cache
+sudo chown -R 185:185 logs cache data
 
 # 3. PULL + RUN
 docker compose -f docker-compose.published.yml pull

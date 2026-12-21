@@ -198,3 +198,9 @@
        now-correctly-sized panel) then sit inside their frame. */
     .table-scroll > table { width: max-content; min-width: 100%; }
 }
+
+/* Keep all dashboard tabs reachable on tablets and narrower desktops. */
+@media (min-width: 769px) and (max-width: 1399px) {
+    header nav.tabs { flex: 1 1 0; min-width: 0; flex-wrap: nowrap; overflow-x: auto; }
+    header nav.tabs a { white-space: nowrap; }
+}

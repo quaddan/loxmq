@@ -14,7 +14,6 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
-import java.nio.file.attribute.BasicFileAttributes;
 import java.util.List;
 import java.util.ServiceLoader;
 
@@ -93,7 +92,7 @@ class ProgramErrorLogGuardTest
     void appendedToTheSameFile() throws IOException
     {
         Path log = write( "error.log", WS_CLOSED + "\n" );
-        ProgramErrorLogGuard.Mark mark = mark( log );
+        ProgramErrorLogGuard.Mark mark = ProgramErrorLogGuard.markOf( directory );
 
         append( log, OBSERVER_FAILED + "\n" );
 
@@ -105,7 +104,7 @@ class ProgramErrorLogGuardTest
     void renamedAtTheNextStart() throws IOException
     {
         Path log = write( "error.log", WS_CLOSED + "\n" );
-        ProgramErrorLogGuard.Mark mark = mark( log );
+        ProgramErrorLogGuard.Mark mark = ProgramErrorLogGuard.markOf( directory );
 
         // The program logs while it stops, then the next one starts: the file
         // is renamed and a new one begins.
@@ -116,6 +115,39 @@ class ProgramErrorLogGuardTest
         String added = ProgramErrorLogGuard.readAddedSince( directory, mark );
 
         assertThat( added ).contains( OBSERVER_FAILED ).contains( MQTT_LOST ).doesNotContain( WS_CLOSED );
+        assertThat( added.indexOf( OBSERVER_FAILED ) ).as( "the oldest file first" ).isLessThan( added.indexOf( MQTT_LOST ) );
+    }
+
+    @Test
+    @DisplayName( "files renamed by earlier starts are not read again when they move one place further" )
+    void earlierFilesAreNotReadAgain() throws IOException
+    {
+        write( "error.log.1", OBSERVER_FAILED + "\n" );
+        Path log = write( "error.log", WS_CLOSED + "\n" );
+        ProgramErrorLogGuard.Mark mark = ProgramErrorLogGuard.markOf( directory );
+
+        Files.move( directory.resolve( "error.log.1" ), directory.resolve( "error.log.2" ) );
+        Files.move( log, directory.resolve( "error.log.1" ) );
+        write( "error.log", MQTT_LOST + "\n" );
+
+        assertThat( ProgramErrorLogGuard.readAddedSince( directory, mark ) ).isEqualTo( MQTT_LOST + "\n" );
+    }
+
+    @Test
+    @DisplayName( "a file still empty before the class, renamed afterwards: all it received is read" )
+    void emptyFileRenamedAfterwards() throws IOException
+    {
+        write( "error.log.1", WS_CLOSED + "\n" );
+        Path log = write( "error.log", "" );
+        ProgramErrorLogGuard.Mark mark = ProgramErrorLogGuard.markOf( directory );
+
+        append( log, OBSERVER_FAILED + "\n" );
+        Files.move( directory.resolve( "error.log.1" ), directory.resolve( "error.log.2" ) );
+        Files.move( log, directory.resolve( "error.log.1" ) );
+        write( "error.log", MQTT_LOST + "\n" );
+
+        assertThat( ProgramErrorLogGuard.readAddedSince( directory, mark ) )
+                .isEqualTo( OBSERVER_FAILED + "\n" + MQTT_LOST + "\n" );
     }
 
     @Test
@@ -135,8 +167,10 @@ class ProgramErrorLogGuardTest
     @DisplayName( "the guard is registered for automatic detection — nobody has to remember it on a new test class" )
     void isRegistered()
     {
+        // Class<?> given explicitly: javac accepts the inferred wildcard type,
+        // the Eclipse compiler (VS Code) refuses contains( … ) on it.
         assertThat( ServiceLoader.load( org.junit.jupiter.api.extension.Extension.class ).stream()
-                                 .map( ServiceLoader.Provider::type ) )
+                                 .<Class<?>>map( ServiceLoader.Provider::type ) )
                 .contains( ProgramErrorLogGuard.class );
     }
 
@@ -150,11 +184,5 @@ class ProgramErrorLogGuardTest
     private static void append( Path file, String text ) throws IOException
     {
         Files.writeString( file, text, StandardCharsets.UTF_8, StandardOpenOption.APPEND );
-    }
-
-    private static ProgramErrorLogGuard.Mark mark( Path file ) throws IOException
-    {
-        BasicFileAttributes attributes = Files.readAttributes( file, BasicFileAttributes.class );
-        return new ProgramErrorLogGuard.Mark( attributes.fileKey(), attributes.size() );
     }
 }

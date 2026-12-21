@@ -62,10 +62,51 @@ those files ever disagree, the files are right.
 
 | Property | Default | Env | Meaning |
 |---|---|---|---|
+| `loxone.management.home-assistant-page-visible` | `true` | `LOXONE_MANAGEMENT_HOME_ASSISTANT_PAGE_VISIBLE` | Set to `false` and restart LoxMQ to hide the tab on every page and return HTTP 404 for `/home-assistant`. The discovery API and MQTT synchronization operate independently. |
 | `loxone.management.public-host` | *(unset)* | `LOXONE_MANAGEMENT_PUBLIC_HOST` | FQDN shown in startup logs + dashboard self-links. Decouples the bind address (`quarkus.http.host`, often `0.0.0.0`) from the URL an operator pastes in a browser. When unset, the literal `quarkus.http.host` is shown. |
 | `loxone.management.default-theme` | `auto` | `LOXONE_MANAGEMENT_DEFAULT_THEME` | Default web-UI colour theme before any per-user choice: `auto` (follow the browser/OS `prefers-color-scheme`), `light`, or `dark`. A user's explicit ☀️/🌙 toggle (saved in `localStorage`) always overrides it. Injected into `<html data-default-theme>` and applied by `js/theme.js` before the first paint (no flash). |
 
 ---
+
+### Home Assistant discovery storage
+
+| Property | Default | Env | Meaning |
+|---|---|---|---|
+| `loxone.discovery.prefix` | `homeassistant` | `LOXMQ_DISCOVERY_PREFIX` | Topic prefix of the Home Assistant announcements. Each profile reads its own variable first (`LOXMQ_DISCOVERY_PREFIX_DEV`, `LOXMQ_DISCOVERY_PREFIX_STAGING`, `LOXMQ_DISCOVERY_PREFIX_PROD`). The Home Assistant page can override it for its environment. |
+| `loxone.discovery.data-directory` | `data` | `LOXMQ_DATA_DIR` | Where the selections and the announcements owned by loxmq are kept, under `<data-directory>/<app-id>/`. Back it up. |
+
+The Home Assistant page shows which environment you are editing. Saving a prefix
+overrides the configured value for that environment. Clearing the field and applying
+restores its configured value. To set deployment defaults in a shared environment file:
+
+```dotenv
+LOXMQ_DISCOVERY_PREFIX_DEV=iot/homeassistant-dev
+LOXMQ_DISCOVERY_PREFIX_STAGING=iot/homeassistant-staging
+LOXMQ_DISCOVERY_PREFIX_PROD=iot/homeassistant
+```
+
+Each profile falls back to `LOXMQ_DISCOVERY_PREFIX`, then to `homeassistant`.
+The configuration property is `loxone.discovery.prefix`. The REST GET returns
+`environment`. PUT accepts `prefixOverride` (string to override, null to inherit,
+omitted to preserve). Clients can send the environment from GET with their PUT.
+A mismatched environment returns HTTP 409. Applying a change moves announcements
+recorded in the current environment's journal when the broker and catalogue are available.
+
+`loxone.discovery.data-directory` defaults to `data` and accepts the environment override
+`LOXMQ_DATA_DIR`. Under `<data-directory>/<app-id>/`, production uses
+`home-assistant.json`, development uses `home-assistant-dev.json` and staging uses
+`home-assistant-staging.json`. Each file stores the prefix override, selection,
+enabled flag, revision and topics owned by that environment. Back up this directory.
+The supplied units and Compose configuration use `/var/lib/loxmq/data`. The published
+Compose file mounts `./data` by default (override with `LOXMQ_DATA_HOST_DIR`).
+
+**Upgrade.** Older files do not record their environment. The existing
+`home-assistant.json` continues to serve production. Development and staging
+start with discovery disabled when their own files are absent. If the old file
+belonged exclusively to a dev or staging instance, stop that instance and rename
+its file to the corresponding name above before its first start after upgrading.
+Keep a shared legacy file with production. On a shared broker, use distinct
+discovery prefixes to keep the environments' announcement topics separate.
 
 ## 4. `loxone.miniserver.*`
 
@@ -243,7 +284,7 @@ Root + QoS, plus the Will and every publish/subscribe endpoint. All topic paths 
 | Property | Default | Meaning |
 |---|---|---|
 | `loxone.transport.topics.root` | `iot/loxmq` | Prefix for all topics (full root `{root}/{app.id}`). Change to re-namespace everything. |
-| `loxone.transport.topics.qos` | `2` | Default QoS (exactly-once) referenced by every entry below. |
+| `loxone.transport.topics.qos` | `2` | Default QoS (exactly-once) referenced by every entry below. Every QoS is `0`, `1` or `2`; any other value stops loxmq at start-up. |
 | `…topics.will.enable` | `true` | Enable Last-Will-Testament presence toggle. |
 | `…topics.will.retain` | `true` | Retain the presence message. |
 | `…topics.will.message-online` / `.message-offline` | `online` / `offline` | Presence payloads. |

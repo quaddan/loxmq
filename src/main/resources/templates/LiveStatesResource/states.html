@@ -258,6 +258,9 @@
             <a href="/"          data-i18n="nav.dashboard">Dashboard</a>
             <a href="/states"    data-i18n="nav.states" class="active">States live</a>
             <a href="/commands"  data-i18n="nav.commands">Commands</a>
+            {#if homeAssistantPageVisible}
+                <a href="/home-assistant" data-i18n="nav.homeAssistant">Home Assistant</a>
+            {/if}
             <a href="/schedules" data-i18n="nav.schedules">Schedules</a>
             <a href="/users"     data-i18n="nav.users">Users</a>
             <a href="/logs"      data-i18n="nav.logs">Logs</a>

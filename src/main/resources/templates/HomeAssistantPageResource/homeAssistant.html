@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<html lang="en" data-i18n-page-title="ha.pageTitle" data-default-theme="{defaultTheme}">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>loxmq — Home Assistant</title>
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+    <script src="/js/i18n.js?v={cacheBust}"></script>
+    <link rel="stylesheet" href="/css/theme.css?v={cacheBust}">
+    <script src="/js/theme.js?v={cacheBust}"></script>
+    <link rel="stylesheet" href="/css/home-assistant.css?v={cacheBust}">
+    <link rel="stylesheet" href="/css/mobile.css?v={cacheBust}">
+    <link rel="stylesheet" href="/css/button-fx.css?v={cacheBust}">
+    <script defer src="/js/home-assistant.js?v={cacheBust}"></script>
+</head>
+<body>
+    <header>
+        <h1>
+            <a href="/" style="line-height:0;"><img class="logo" src="/images/loxmq-logo-compact.svg" alt=""></a>
+            <span class="vh">loxmq</span>
+        </h1>
+        <nav class="tabs">
+            <a href="/"          data-i18n="nav.dashboard">Dashboard</a>
+            <a href="/states"    data-i18n="nav.states">States live</a>
+            <a href="/commands"  data-i18n="nav.commands">Commands</a>
+            {#if homeAssistantPageVisible}
+                <a href="/home-assistant" data-i18n="nav.homeAssistant" class="active" aria-current="page">Home Assistant</a>
+            {/if}
+            <a href="/schedules" data-i18n="nav.schedules">Schedules</a>
+            <a href="/users"     data-i18n="nav.users">Users</a>
+            <a href="/logs"      data-i18n="nav.logs">Logs</a>
+            <a href="/system"    data-i18n="nav.system">System</a>
+        </nav>
+        <button id="theme-toggle" class="theme-toggle" type="button" data-i18n-attr="title:theme.toggle,aria-label:theme.toggle">☀️</button>
+        <select class="lang-switcher" data-i18n-switcher data-i18n-attr="title:lang.label">
+            <option value="fr">Français</option>
+            <option value="en">English</option>
+            <option value="de">Deutsch</option>
+        </select>
+    </header>
+
+    <main>
+        <section class="panel" aria-labelledby="ha-title">
+            <h2 id="ha-title" data-i18n="ha.title">MQTT discovery</h2>
+            <div class="summary-bar">
+                <label class="enable"><input id="enabled" type="checkbox" disabled> <span data-i18n="ha.enable">Enable discovery</span></label>
+                <span id="broker" class="badge"></span>
+                <span><span data-i18n="ha.lastSync">Last sync</span> <time id="last-sync">—</time></span>
+            </div>
+            <div class="discovery-prefix">
+                <label for="prefix" data-i18n="ha.prefix">Discovery prefix</label>
+                <input id="prefix" type="text" spellcheck="false" autocomplete="off" disabled aria-describedby="prefix-help prefix-preview prefix-error">
+                <small id="prefix-help"></small>
+                <code id="prefix-preview"></code>
+                <small id="prefix-error" class="error" hidden data-i18n="ha.prefixInvalid">Invalid discovery prefix</small>
+            </div>
+            <p id="issue" class="notice" role="status" hidden></p>
+            <p id="sync-error" class="error" role="status" hidden></p>
+        </section>
+
+        <section class="panel" aria-labelledby="ha-equipment">
+            <h2 id="ha-equipment" data-i18n="ha.equipment">Equipment</h2>
+            <div class="filters">
+                <label><span data-i18n="commands.field.room">Room</span><select id="room"></select></label>
+                <label><span data-i18n="commands.field.type">Type</span><select id="type"></select></label>
+                <label id="controller-filter" hidden><span data-i18n="ha.lightingController">Lighting controller</span><select id="controller"></select></label>
+                <label><span data-i18n="ha.search">Search equipment</span><input id="search" type="search"></label>
+                <button id="select-room" type="button" disabled data-i18n="ha.selectRoom">Select compatible equipment in this view</button>
+            </div>
+            <div class="view-filters">
+                <label><input type="checkbox" id="checked-only"> <span data-i18n="ha.checkedOnly">Checked only</span> <span id="checked-count"></span></label>
+                <details id="status-filter">
+                    <summary><span data-i18n="ha.statusFilter">Statuses</span> · <span id="status-summary" data-i18n="ha.status.all">All</span></summary>
+                    <div class="status-options">
+                        <label><input type="checkbox" value="published"> <span data-i18n="ha.status.published">Published to broker</span></label>
+                        <label><input type="checkbox" value="pending"> <span data-i18n="ha.status.pending">Pending synchronization</span></label>
+                        <label><input type="checkbox" value="available"> <span data-i18n="ha.status.available">Available</span></label>
+                        <label><input type="checkbox" value="adding"> <span data-i18n="ha.status.adding">To add</span></label>
+                        <label><input type="checkbox" value="updating"> <span data-i18n="ha.status.updating">To update</span></label>
+                        <label><input type="checkbox" value="moving"> <span data-i18n="ha.status.moving">To move</span></label>
+                        <label><input type="checkbox" value="removing"> <span data-i18n="ha.status.removing">To remove</span></label>
+                        <label><input type="checkbox" value="missing"> <span data-i18n="ha.status.missing">Missing from catalogue</span></label>
+                        <label><input type="checkbox" value="unsupported"> <span data-i18n="ha.status.unsupported">Unsupported</span></label>
+                        <button id="clear-status" type="button" disabled data-i18n="ha.clearStatus">Clear status filter</button>
+                    </div>
+                </details>
+            </div>
+            <div class="table-scroll">
+                <table>
+                    <thead><tr>
+                        <th scope="col" data-i18n="ha.expose">Expose</th>
+                        <th scope="col" data-i18n="commands.field.room">Room</th>
+                        <th scope="col" data-i18n="ha.equipment">Equipment</th>
+                        <th scope="col" data-i18n="ha.entity">Home Assistant entity</th>
+                        <th scope="col" data-i18n="dashboard.dt.status">Status</th>
+                    </tr></thead>
+                    <tbody id="items"></tbody>
+                </table>
+            </div>
+            <p id="empty" role="status" data-i18n="common.loading">Loading…</p>
+            <div class="actions">
+                <span id="changes" role="status"></span>
+                <button id="cancel" type="button" disabled data-i18n="common.cancel">Cancel</button>
+                <button id="apply" type="button" disabled data-i18n="ha.apply">Apply</button>
+            </div>
+            <p id="feedback" role="status" hidden></p>
+        </section>
+    </main>
+</body>
+</html>

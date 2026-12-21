@@ -66,6 +66,7 @@ plenty for both forms.
 /var/lib/loxmq/                         owner loxmq:loxmq, mode 0750 — the only writable tree
 ├── logs/                               log files
 ├── cache/                              structure file of the Miniserver
+├── data/                               Home Assistant discovery selections and declarations
 └── jfr/                                flight recording (Java version only)
 
 /etc/loxmq/
@@ -78,7 +79,7 @@ Creation:
 sudo adduser --system --group --no-create-home loxmq
 
 sudo install -d -o loxmq -g loxmq -m 0750 /opt/loxmq /var/lib/loxmq \
-     /var/lib/loxmq/logs /var/lib/loxmq/cache /var/lib/loxmq/jfr
+     /var/lib/loxmq/logs /var/lib/loxmq/cache /var/lib/loxmq/data /var/lib/loxmq/jfr
 sudo install -d -o root  -g loxmq -m 0750 /opt/loxmq/certs /etc/loxmq
 ```
 
@@ -207,7 +208,7 @@ Download the released program as described in *Quick install* of
 # Built inside a container — nothing else to install.
 ./mvnw -DskipTests -Pnative -Dquarkus.profile=prod -Dquarkus.native.container-build=true package
 
-scp target/loxmq-1.3.1-runner prod:/opt/loxmq/loxmq
+scp target/loxmq-1.4.0-runner prod:/opt/loxmq/loxmq
 ssh prod 'sudo chown loxmq:loxmq /opt/loxmq/loxmq && sudo chmod 0755 /opt/loxmq/loxmq'
 ```
 
@@ -272,14 +273,15 @@ systemd-analyze verify /etc/systemd/system/loxmq-{jvm,native}.service
 ### 6.5 Where the units make loxmq write
 
 The service can only write under `/var/lib/loxmq` (`ProtectSystem=strict`;
-`/opt` is read-only for it). Both units therefore set two variables:
+`/opt` is read-only for it). Both units set the following variables:
 
 | Variable | Points to | Used for |
 |---|---|---|
 | `LOG_DIR`   | `/var/lib/loxmq/logs`  | every log file |
+| `LOXMQ_DATA_DIR` | `/var/lib/loxmq/data` | persistent Home Assistant selections |
 | `CACHE_DIR` | `/var/lib/loxmq/cache` | `loxone.miniserver.cache.directory` |
 
-If you write your own unit, keep these two variables. Without them loxmq tries
+If you write your own unit, keep these variables. Without them loxmq tries
 to write under `/opt/loxmq/`, which it may not: the log files are not written
 and the structure file is downloaded again at every start.
 
@@ -335,7 +337,7 @@ it**. Install both each time. The service file rarely changes — but when it
 does, the program alone does not bring the change.
 
 ```bash
-V=1.3.1                      # the release you downloaded (INSTALL.md, Quick install)
+V=1.4.0                      # the release you downloaded (INSTALL.md, Quick install)
 
 sudo systemctl stop loxmq-native.service
 sudo install -o loxmq -g loxmq -m 0755 "loxmq-$V-linux-amd64" /opt/loxmq/loxmq

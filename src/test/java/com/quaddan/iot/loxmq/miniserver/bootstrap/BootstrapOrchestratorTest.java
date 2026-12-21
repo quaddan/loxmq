@@ -30,9 +30,12 @@ import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
+import java.time.Instant;
 import java.util.Base64;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -63,6 +66,8 @@ class BootstrapOrchestratorTest
     private static       HttpServer             server;
     private static final Map< String, String >  RESPONSES = new ConcurrentHashMap<>();
     private static final Map< String, Integer > STATUSES  = new ConcurrentHashMap<>();
+    /** The paths asked, in order — to see what a call asked and what it did not. */
+    private static final List< String >         ASKED     = new CopyOnWriteArrayList<>();
 
     @Inject
     BootstrapOrchestrator orchestrator;
@@ -106,6 +111,7 @@ class BootstrapOrchestratorTest
         server.createContext( "/", exchange ->
         {
             String path    = exchange.getRequestURI().getPath();
+            ASKED.add( path );
             String body    = RESPONSES.getOrDefault( path, "no response configured for " + path );
             int    code    = STATUSES.getOrDefault( path, 200 );
             byte[] payload = body.getBytes( StandardCharsets.UTF_8 );
@@ -132,6 +138,7 @@ class BootstrapOrchestratorTest
     {
         RESPONSES.clear();
         STATUSES.clear();
+        ASKED.clear();
         state.clear();
     }
 
@@ -219,6 +226,60 @@ class BootstrapOrchestratorTest
         // No downgrade reason because secure=false in the test profile (operator
         // explicitly wanted PLAIN, got PLAIN). The "Gen1 ⇒ PLAIN with downgrade
         // reason" branch is in ConnectionModeResolverTest with secure=true.
+    }
+
+    // ==========================================================================
+    //  Identity read again (the firmware check)
+    // ==========================================================================
+
+    @Test
+    @DisplayName( "refreshIdentity: the new firmware version replaces the one held; nothing else is asked, the tracker is left alone" )
+    void refreshIdentity_readsTheVersionAgain() throws Exception
+    {
+        RESPONSES.put( "/jdev/cfg/apiKey", cfgApi( "17.0.3.31" ) );
+        RESPONSES.put( "/jdev/sys/getPublicKey", """
+                                                 {"LL":{"control":"dev/sys/getPublicKey",\
+                                                 "value":"-----BEGIN CERTIFICATE-----%s-----END CERTIFICATE-----",\
+                                                 "Code":"200"}}""".formatted(
+                Base64.getEncoder().encodeToString( generateRsaPublicKey() ) ) );
+        orchestrator.run();
+        Instant bootstrapEnded = tracker.completedAt().orElseThrow();
+
+        // The Miniserver is updated while loxmq runs.
+        RESPONSES.put( "/jdev/cfg/apiKey", cfgApi( "17.3.11.23" ) );
+        ASKED.clear();
+
+        MiniserverIdentity id = orchestrator.refreshIdentity();
+
+        assertThat( id.version().toString() ).isEqualTo( "17.3.11.23" );
+        assertThat( state.identity() ).contains( id );
+        assertThat( ASKED ).containsExactly( "/jdev/cfg/apiKey" );
+        assertThat( tracker.status() ).isEqualTo( BootstrapStatus.SUCCESS );
+        assertThat( tracker.completedAt() ).contains( bootstrapEnded );
+    }
+
+    @Test
+    @DisplayName( "refreshIdentity: the Miniserver cannot be asked ⇒ BootstrapException, the identity held stays" )
+    void refreshIdentity_failureKeepsTheIdentityHeld()
+    {
+        RESPONSES.put( "/jdev/cfg/apiKey", cfgApi( "17.0.3.31" ) );
+        MiniserverIdentity held = orchestrator.refreshIdentity();
+
+        STATUSES.put( "/jdev/cfg/apiKey", 503 );
+
+        assertThatThrownBy( () -> orchestrator.refreshIdentity() )
+                .isInstanceOf( BootstrapException.class )
+                .hasMessageContaining( "HTTP 503" );
+        assertThat( state.identity() ).contains( held );
+    }
+
+    private static String cfgApi( String version )
+    {
+        return """
+               {"LL":{"control":"dev/cfg/apiKey","value":\
+               "{'snr':'50:4F:94:AA:BB:CC','version':'%s','key':'DEADBEEF',\
+               'isInTrust':false,'local':true,'address':'127.0.0.1','httpsStatus':1}",\
+               "Code":"200"}}""".formatted( version );
     }
 
     // ==========================================================================

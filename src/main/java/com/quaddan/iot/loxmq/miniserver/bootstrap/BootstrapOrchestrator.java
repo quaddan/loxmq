@@ -118,6 +118,25 @@ public class BootstrapOrchestrator
         }
     }
 
+    /**
+     * Ask the Miniserver for its identity again ({@code jdev/cfg/apiKey} only)
+     * and replace the one held in {@link MiniserverState}. For a reader that
+     * needs what the Miniserver says NOW — the firmware check: the Miniserver
+     * can be updated while loxmq runs, and the reconnection that follows the
+     * update does not run the bootstrap again.
+     * <p>
+     * Not a bootstrap: the {@link BootstrapTracker} and the public key are left
+     * as they are. On failure the identity held is left as it is too.
+     *
+     * @throws BootstrapException when the Miniserver cannot be asked or its answer read
+     */
+    public MiniserverIdentity refreshIdentity()
+    {
+        MiniserverIdentity identity = fetchAndParseIdentity();
+        miniserverState.update( identity );
+        return identity;
+    }
+
     // ==========================================================================
     //  Step 1 — cfgApi
     // ==========================================================================

@@ -5,9 +5,11 @@
 
 package com.quaddan.iot.loxmq.miniserver.session;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.enterprise.context.ApplicationScoped;
+import jakarta.enterprise.event.Event;
 import jakarta.enterprise.event.ObservesAsync;
 import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
@@ -76,6 +78,8 @@ public class LoxApp3MetadataResolver
     LoxApp3Cache cache;
     @Inject
     ObjectMapper jsonMapper;
+    @Inject
+    Event< IndexedControls > indexedControls;
 
     /** Inverse map state-UUID → ControlMetadata. Volatile single-reference
      *  swap on each reparse — readers don't lock. Starts empty until the
@@ -119,15 +123,108 @@ public class LoxApp3MetadataResolver
                               String roomName,
                               String catName,
                               String type,
-                              String uuid)
+                              String uuid,
+                              @JsonIgnore boolean secured,
+                              @JsonIgnore ColorPicker picker,
+                              @JsonIgnore int shadingAnimation, @JsonIgnore RoomClimate roomClimate,
+                              @JsonIgnore List< MonitoredOpening > windows, @JsonIgnore JsonNode details, @JsonIgnore int siteTemperatureUnit)
     {
+        public ControlInfo( String controlName, String roomName, String catName, String type, String uuid,
+                            boolean secured, ColorPicker picker, int animation, RoomClimate climate, List< MonitoredOpening > windows )
+        {
+            this( controlName, roomName, catName, type, uuid, secured, picker, animation, climate, windows,
+                    com.fasterxml.jackson.databind.node.MissingNode.getInstance(), -1 );
+        }
+
+        public ControlInfo( String controlName, String roomName, String catName, String type, String uuid )
+        {
+            this( controlName, roomName, catName, type, uuid, false, null, -1, null, List.of() );
+        }
+
+        public ControlInfo( String controlName, String roomName, String catName, String type, String uuid, boolean secured )
+        {
+            this( controlName, roomName, catName, type, uuid, secured, null, -1, null, List.of() );
+        }
+    }
+
+    public record MonitoredOpening(String uuid, String name, String room, String installPlace) {}
+
+    private static List< MonitoredOpening > monitoredOpenings( JsonNode windows )
+    {
+        if ( !windows.isArray() ) { return List.of(); }
+        List< MonitoredOpening > result = new ArrayList<>();
+        // Even an unnamed entry occupies a position in the windowStates string.
+        for ( JsonNode window : windows )
+        {
+            result.add( new MonitoredOpening( window.path( "uuid" ).asText( "" ), window.path( "name" ).asText( "" ),
+                    window.path( "room" ).asText( "" ), window.path( "installPlace" ).asText( "" ) ) );
+        }
+        return List.copyOf( result );
+    }
+
+    /** IRCv2 comfort setpoint and operating mode inputs, per Structure File pp. 78–84. */
+    public record RoomClimate(String unit, boolean heating, String comfortState, String comfortCommand,
+                              boolean comfortWritable, boolean modeWritable)
+    {
+        static RoomClimate from( JsonNode details, int siteUnit )
+        {
+            String unit = switch ( extractUnit( details.path( "format" ).asText() ).strip() )
+            {
+                case "°C" -> "C";
+                case "°F" -> "F";
+                default -> siteUnit == 0 ? "C" : siteUnit == 1 ? "F" : null;
+            };
+            int capability = details.path( "possibleCapabilities" ).asInt( 0 ) & 3;
+            if ( unit == null || ( capability != 1 && capability != 2 ) ) { return null; }
+            boolean heat = capability == 1;
+            boolean shared = details.path( "singleComfortTemperature" ).asBoolean(
+                    details.path( "SingleComfortTemperature" ).asBoolean( false ) );
+            int inputs = details.path( "connectedInputs" ).asInt( -1 );
+            int comfortMask = shared ? 4 : heat ? 1 : 2;
+            return new RoomClimate( unit, heat, heat || shared ? "comfortTemperature" : "comfortTemperatureCool",
+                    heat || shared ? "setComfortTemperature" : "setComfortTemperatureCool",
+                    ( inputs & ( comfortMask | ( 1 << 14 ) ) ) == 0, ( inputs & ( 1 << 11 ) ) == 0 );
+        }
+    }
+
+    /** Capabilities of a ColorPickerV2 channel, from its LoxAPP3 details. */
+    public record ColorPicker(boolean supportsHs, int minKelvin, int maxKelvin)
+    {
+        static ColorPicker from( JsonNode details )
+        {
+            String type = details.path( "pickerType" ).asText();
+            boolean hs = "Rgb".equalsIgnoreCase( type ) || "Lumitech".equalsIgnoreCase( type );
+            int min = details.path( "TWMin" ).asInt( details.has( "TWMin" ) ? 0 : 2700 );
+            int max = details.path( "TWMax" ).asInt( details.has( "TWMax" ) ? 0 : 6500 );
+            return ( hs || "TunableWhite".equalsIgnoreCase( type ) ) && min > 0 && max > min
+                    ? new ColorPicker( hs, min, max ) : null;
+        }
+    }
+
+    /** Null identifies a non-meter state. An empty unit is valid for a meter reading. */
+    private static String meterUnit( JsonNode details, String state )
+    {
+        String format = switch ( state )
+        {
+            case "actual" -> "actualFormat";
+            case "total", "totalDay", "totalWeek", "totalMonth", "totalYear" -> "totalFormat";
+            case "totalNeg", "totalNegDay", "totalNegWeek", "totalNegMonth", "totalNegYear" ->
+                    details.hasNonNull( "totalFormatNeg" ) ? "totalFormatNeg" : "totalFormat";
+            case "storage" -> "storageFormat";
+            default -> null;
+        };
+        return format == null ? null : extractUnit( details.path( format ).asText( "" ) ).strip();
     }
 
     /** A named state of a control: its Loxone state name (e.g.
      *  {@code "position"}, {@code "active"}) + the state-UUID that carries
      *  its live value. */
-    public record StateRef(String name, String uuid)
+    public record StateRef(String name, String uuid, @JsonIgnore String meterUnit)
     {
+        public StateRef( String name, String uuid )
+        {
+            this( name, uuid, null );
+        }
     }
 
     /**
@@ -155,6 +252,9 @@ public class LoxApp3MetadataResolver
         public static CommandSurface empty() { return new CommandSurface( Topology.empty(), Map.of() ); }
     }
 
+    /** A validated structure, with command addresses and state metadata taken from the same revision. */
+    public record IndexedControls(CommandSurface surface, Map< String, ControlMetadata > metadata) {}
+
     /** Topology snapshot updated in the same pass as {@link #stateUuidToControl}
      *  on reparse. Same consistency guarantee: volatile single-reference swap. */
     private volatile Topology topology = Topology.empty();
@@ -179,7 +279,7 @@ public class LoxApp3MetadataResolver
      * session orchestrator. The map swap is volatile, so concurrent readers
      * either see the old or the new map atomically.
      */
-    public void onMiniserverConnected( @ObservesAsync MiniserverConnectedEvent event )
+    public synchronized void onMiniserverConnected( @ObservesAsync MiniserverConnectedEvent event )
     {
         Optional< String > json = cache.load();
         if ( json.isEmpty() )
@@ -208,6 +308,12 @@ public class LoxApp3MetadataResolver
             topology           = nextTopology;
             commandSurface     = nextSurface;
             operatingModes     = nextOpModes;
+            // An empty or missing structure during startup is not evidence that every
+            // device was deleted. Consumers keep the last complete catalogue in that case.
+            if ( !nextSurface.topology().controls().isEmpty() )
+            {
+                indexedControls.fire( new IndexedControls( nextSurface, next ) );
+            }
             LOG.infof( "LoxApp3 metadata indexed: %d state UUIDs mapped to controls (rooms=%d, cats=%d, unique controls=%d, command controls incl. sub=%d, command controls-with-states=%d, opModes=%d)",
                        ( Integer ) next.size(),
                        ( Integer ) nextTopology.rooms().size(),
@@ -332,7 +438,7 @@ public class LoxApp3MetadataResolver
      * ({@code "Parent › Child"}) for disambiguation; room / category are
      * inherited from the enclosing top-level control (sub-controls carry none).
      *
-     * <p>{@link #topology()} and {@link #parse()} are deliberately left
+     * <p>{@link #topology()} and {@link #parse(String)} are deliberately left
      * untouched: the /states page keeps its top-level-only view and enrichment.
      */
     CommandSurface computeCommandSurface( String loxApp3Json ) throws Exception
@@ -362,7 +468,8 @@ public class LoxApp3MetadataResolver
                 rooms.add( room );
                 cats.add( cat );
 
-                addControl( controls, controlStates, entry.getKey(), control, room, cat, "" );
+                addControl( controls, controlStates, entry.getKey(), control, room, cat, "", false,
+                            root.path( "msInfo" ).path( "tempUnit" ).asInt( -1 ) );
             }
         }
 
@@ -386,7 +493,7 @@ public class LoxApp3MetadataResolver
     private static void addControl( Map< String, ControlInfo > controls,
                                     Map< String, List< StateRef > > controlStates,
                                     String key, JsonNode control,
-                                    String room, String cat, String namePrefix )
+                                    String room, String cat, String namePrefix, boolean parentSecured, int siteUnit )
     {
         String name = control.path( "name" ).asText( "" );
         name = name.isEmpty() ? "UNKNOWN" : name;
@@ -397,7 +504,18 @@ public class LoxApp3MetadataResolver
         String uuid = control.path( "uuidAction" ).asText( key );
 
         String ckey = display + "|" + room + "|" + cat + "|" + uuid;
-        controls.putIfAbsent( ckey, new ControlInfo( display, room, cat, type, uuid ) );
+        boolean secured = parentSecured || control.path( "isSecured" ).asBoolean( false );
+        JsonNode animation = control.path( "details" ).path( "animation" );
+        controls.putIfAbsent( ckey, new ControlInfo( display, room, cat, type, uuid, secured,
+                "ColorPickerV2".equals( type ) ? ColorPicker.from( control.path( "details" ) ) : null,
+                animation.isIntegralNumber() && animation.canConvertToInt() ? animation.intValue() : -1,
+                "IRoomControllerV2".equals( type ) ? RoomClimate.from( control.path( "details" ), siteUnit ) : null,
+                "WindowMonitor".equals( type ) ? monitoredOpenings( control.path( "details" ).path( "windows" ) ) : List.of(),
+                switch ( type )
+                {
+                    case "Daytimer", "IRCV2Daytimer", "EFM", "NfcCodeTouch", "Slider" -> control.path( "details" );
+                    default -> com.fasterxml.jackson.databind.node.MissingNode.getInstance();
+                }, siteUnit ) );
 
         // Collect this control's named states (each carries a state-UUID that
         // delivers its live value). A state value may be a single UUID or an
@@ -409,17 +527,18 @@ public class LoxApp3MetadataResolver
             for ( Map.Entry< String, JsonNode > s : states.properties() )
             {
                 String   sname = s.getKey();
+                String unit = "Meter".equals( type ) ? meterUnit( control.path( "details" ), sname ) : null;
                 JsonNode v     = s.getValue();
                 if ( v.isTextual() )
                 {
-                    refs.add( new StateRef( sname, v.asText() ) );
+                    refs.add( new StateRef( sname, v.asText(), unit ) );
                 }
                 else if ( v.isArray() )
                 {
                     for ( JsonNode item : v )
                     {
                         if ( item.isTextual() )
-                        { refs.add( new StateRef( sname, item.asText() ) ); }
+                        { refs.add( new StateRef( sname, item.asText(), unit ) ); }
                     }
                 }
             }
@@ -441,7 +560,7 @@ public class LoxApp3MetadataResolver
             {
                 if ( !sub.getValue().isObject() )
                 { continue; }
-                addControl( controls, controlStates, sub.getKey(), sub.getValue(), room, cat, display );
+                addControl( controls, controlStates, sub.getKey(), sub.getValue(), room, cat, display, secured, siteUnit );
             }
         }
     }
@@ -666,7 +785,7 @@ public class LoxApp3MetadataResolver
     private static final Pattern PRINTF_SPEC = Pattern.compile(
             "%[-+#0 ]*\\d*(?:\\.\\d+)?[dfsexgDFSEXG]" );
 
-    static String extractUnit( String format )
+    public static String extractUnit( String format )
     {
         if ( format == null || format.isEmpty() )
         { return ""; }

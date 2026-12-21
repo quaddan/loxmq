@@ -54,6 +54,7 @@ RUN groupadd --system --gid 185 loxmq \
  && mkdir -p /work \
              /opt/loxmq/certs \
              /var/lib/loxmq/logs \
+             /var/lib/loxmq/data \
              /var/lib/loxmq/cache \
  && chown -R 185:185 /work /var/lib/loxmq
 
@@ -70,6 +71,7 @@ COPY --chmod=555 target/*-runner /work/application
 #   LANG=C.UTF-8 — always available in debian:13-slim (no `locales` package
 #   needed), keeps the JVM file.encoding on UTF-8.
 ENV LOG_DIR=/var/lib/loxmq/logs \
+    LOXMQ_DATA_DIR=/var/lib/loxmq/data \
     CACHE_DIR=/var/lib/loxmq/cache \
     LANG=C.UTF-8
 

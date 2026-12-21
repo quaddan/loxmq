@@ -13,6 +13,8 @@ Anyone who can reach the loxmq address can:
 
 - switch your devices (send commands to the Miniserver),
 - create, change and delete Miniserver users,
+- choose which devices Home Assistant creates from your broker, with their
+  buttons and switches (the Home Assistant page),
 - read the logs.
 
 This is a deliberate choice: loxmq is built for a **trusted home network**.
@@ -61,6 +63,8 @@ firmware indicator simply stays empty.
 
 - Anyone who can **publish on your MQTT broker** can send commands to the
   Miniserver through loxmq. Protect the broker with accounts and access rules.
+  Anyone who can publish under the Home Assistant discovery prefix can also
+  make Home Assistant create devices: keep that right for loxmq.
 - The option `tls-skip-hostname-verification` weakens the check of the
   Miniserver certificate. Use it only when you reach the Miniserver by its
   address instead of its name, and switch it off once the certificate matches.

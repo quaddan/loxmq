@@ -74,6 +74,8 @@ quarkus:
     always-include: true
 
 loxone:
+  discovery:
+    prefix: ${LOXMQ_DISCOVERY_PREFIX_DEV:${LOXMQ_DISCOVERY_PREFIX:homeassistant}}
   miniserver:
     # local LAN miniserver (Cocoon Gen2 dev token).
     connection:

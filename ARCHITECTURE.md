@@ -152,6 +152,34 @@ fetched from the internet.
 - The `/system` page can only run commands from a fixed list shipped with the
   program. Commands that touch users, tokens or encryption are not in the list.
 
+## Home Assistant discovery
+
+Home Assistant can create devices by itself when it finds a description of
+them on the broker (MQTT discovery). loxmq publishes such descriptions for the
+Loxone equipment you choose on the Home Assistant page. It is off until you
+switch it on there.
+
+- **What can be offered** — loxmq reads the structure file of the Miniserver
+  and lists, control by control, what Home Assistant can show: sensors,
+  switches, lights and lighting moods, blinds and gates, thermostats, meters,
+  schedules, central controls and more. A control that cannot be offered — a
+  security code is needed, a state is missing — is listed with the reason.
+- **Nothing new on the wire** — a description only tells Home Assistant which
+  topics to read and where to send commands: the state topics loxmq already
+  publishes and the command topic it already listens to. A command from Home
+  Assistant follows the same path as any other MQTT command.
+- **Renaming keeps the device** — a device is identified by the app id and
+  the address of the control, not by its name or its room.
+- **Available only when it can work** — Home Assistant shows a device as
+  available only while loxmq is online and connected to the Miniserver.
+- **Nothing left behind** — before it publishes a description, loxmq writes
+  down that it did, and it forgets it only once the broker has confirmed its
+  removal. After a crash or a broker outage it still knows what to clean up.
+  This record and your selection are kept in the data directory, one file per
+  environment.
+- **One at a time** — descriptions are published one after the other,
+  retained, each confirmed by the broker. A failure is tried again 5 seconds
+  later, and each reconnection to the broker checks everything again.
 ## Security choices
 
 | Choice | Why |
@@ -170,8 +198,7 @@ fetched from the internet.
 |------------------|------------------------------------------------------------|
 | log directory    | `application.log`, `warn.log`, `error.log`, `commands.log`, `audit.log` — rotated automatically |
 | cache directory  | the Miniserver structure file                              |
-
-Nothing else: there is no database.
+| data directory   | your Home Assistant selection and the list of descriptions loxmq left on the broker, one file per environment — back it up |
 
 ## Limits to know
 
@@ -196,6 +223,7 @@ All the code is under `src/main/java/com/quaddan/iot/loxmq/`:
 | `config/`     | the settings, as typed Java interfaces                           |
 | `miniserver/` | everything that talks to the Miniserver (connection, encryption, decoding, users, schedules) |
 | `transport/`  | everything that talks to the MQTT broker                         |
+| `discovery/`  | Home Assistant catalogue, MQTT declarations and durable selection |
 | `management/` | the web pages and the REST API                                   |
 | `health/`     | the health checks                                                |
 | `util/`       | logging and helpers for the native build                         |

@@ -457,13 +457,19 @@ public class HiveMqClient implements MqttClient
         metrics.recordPublish();
         try
         {
-            client.publishWith()
+            var result = client.publishWith()
                   .topic( topic )
                   .qos( MqttQos.fromCode( qos ) )
                   .retain( retain )
                   .payload( payload )
                   .send()
                   .get( wait.toMillis(), TimeUnit.MILLISECONDS );
+            if ( result.getError().isPresent() )
+            {
+                LOG.warnf( "publish on '%s' was rejected: %s", topic, LogText.reason( result.getError().get() ) );
+                metrics.recordOutboundDrop( MqttMetrics.OUTBOUND_FAILED );
+                return false;
+            }
             return true;
         }
         catch ( InterruptedException e )

@@ -46,10 +46,10 @@ cp .env.example .env
 $EDITOR .env
 
 # 3. CERTS — create the host folders and drop in YOUR TLS cert + key.
-mkdir -p certs logs cache config
+mkdir -p certs logs cache data config
 cp /path/to/fullchain.pem certs/
 cp /path/to/privkey.pem   certs/
-sudo chown -R 185:185 logs cache       # the container runs as uid/gid 185
+sudo chown -R 185:185 logs cache data       # the container runs as uid/gid 185
 
 # 4. PULL + RUN
 docker compose -f docker-compose.published.yml pull

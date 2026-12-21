@@ -47,6 +47,8 @@ quarkus:
       reload-period: PT1H
 
 loxone:
+  discovery:
+    prefix: ${LOXMQ_DISCOVERY_PREFIX_STAGING:${LOXMQ_DISCOVERY_PREFIX:homeassistant}}
   miniserver:
     # via internal DNS to satisfy the wildcard cert.
     connection:

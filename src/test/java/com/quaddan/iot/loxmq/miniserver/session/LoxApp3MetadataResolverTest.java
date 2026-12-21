@@ -32,6 +32,22 @@ class LoxApp3MetadataResolverTest
 {
     private static final ObjectMapper JSON = new ObjectMapper();
 
+    @Test
+    void colorPickerDetailsLimitTheExposedColorModesAndKelvinRange()
+    {
+        var details = JSON.createObjectNode();
+        for ( String type : java.util.List.of( "Rgb", "Lumitech", "TunableWhite" ) )
+        {
+            details.put( "pickerType", type );
+            var picker = LoxApp3MetadataResolver.ColorPicker.from( details );
+            assertThat( picker.supportsHs() ).isEqualTo( !"TunableWhite".equals( type ) );
+            assertThat( picker.minKelvin() ).isEqualTo( 2700 );
+            assertThat( picker.maxKelvin() ).isEqualTo( 6500 );
+        }
+        assertThat( LoxApp3MetadataResolver.ColorPicker.from( details.put( "TWMax", 2000 ) ) ).isNull();
+        assertThat( LoxApp3MetadataResolver.ColorPicker.from( JSON.createObjectNode().put( "pickerType", "unknown" ) ) ).isNull();
+    }
+
     /**
      * Mini-LoxAPP3 fixture : 1 room + 1 cat + 2 controls. The first has a
      * single state-UUID ("value"), the second has TWO state-UUIDs sharing
@@ -168,6 +184,44 @@ class LoxApp3MetadataResolverTest
                 .extracting( LoxApp3MetadataResolver.StateRef::name,
                              LoxApp3MetadataResolver.StateRef::uuid )
                 .containsExactly( org.assertj.core.groups.Tuple.tuple( "activeMoods", "state-lc-moods" ) );
+    }
+
+    @Test
+    void roomClimateUsesSiteUnitAndRespectsWiredSettings() throws Exception
+    {
+        var resolver = newResolver();
+        var surface = resolver.computeCommandSurface( """
+                {"msInfo":{"tempUnit":1},"controls":{
+                  "heat":{"type":"IRoomControllerV2","details":{"possibleCapabilities":1,"connectedInputs":2049}},
+                  "cool":{"type":"IRoomControllerV2","details":{"possibleCapabilities":2,"connectedInputs":0,"format":"%.1f°C"}},
+                  "mixed":{"type":"IRoomControllerV2","details":{"possibleCapabilities":3,"connectedInputs":0}},
+                  "unknown":{"type":"IRoomControllerV2","details":{"possibleCapabilities":1}}
+                }}
+                """ );
+        var settings = surface.topology().controls();
+        var heat = settings.stream().filter( c -> c.uuid().equals( "heat" ) ).findFirst().orElseThrow().roomClimate();
+        assertThat( heat.unit() ).isEqualTo( "F" );
+        assertThat( heat.modeWritable() || heat.comfortWritable() ).isFalse();
+        var cool = settings.stream().filter( c -> c.uuid().equals( "cool" ) ).findFirst().orElseThrow().roomClimate();
+        assertThat( cool.unit() ).isEqualTo( "C" );
+        assertThat( cool.comfortCommand() ).isEqualTo( "setComfortTemperatureCool" );
+        assertThat( cool.modeWritable() && cool.comfortWritable() ).isTrue();
+        assertThat( settings.stream().filter( c -> c.uuid().equals( "mixed" ) ).findFirst().orElseThrow().roomClimate() ).isNull();
+        var unknown = settings.stream().filter( c -> c.uuid().equals( "unknown" ) ).findFirst().orElseThrow().roomClimate();
+        assertThat( unknown.modeWritable() || unknown.comfortWritable() ).isFalse();
+    }
+
+    @Test
+    void meterStateUnitsFollowEachReadingFormat() throws Exception
+    {
+        var surface = newResolver().computeCommandSurface( """
+                {"controls":{"meter":{"type":"Meter","details":{
+                    "actualFormat":"%.1fl/h","totalFormat":"%.2fm³","totalFormatNeg":"%.0fl","storageFormat":"%.0f%%"
+                },"states":{"actual":"a","total":"t","totalNegYear":"n","storage":"s","jLocked":"l"}}}}
+                """ );
+        assertThat( surface.controlStates().get( "meter" ) )
+                .extracting( LoxApp3MetadataResolver.StateRef::meterUnit )
+                .containsExactly( "l/h", "m³", "l", "%", null );
     }
 
     @Test

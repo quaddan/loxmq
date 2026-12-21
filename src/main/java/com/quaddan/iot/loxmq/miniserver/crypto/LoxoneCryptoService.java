@@ -264,7 +264,6 @@ public class LoxoneCryptoService
                                  String miniserverPassword,
                                  KeyAndSalt keyAndSalt)
     {
-        String digestAlgo     = resolveDigestAlgorithm(keyAndSalt.hashAlg());
         String macAlgo        = resolveMacAlgorithm(keyAndSalt.hashAlg());
 
         String hashedPassword = passwordHash(miniserverPassword, keyAndSalt);

@@ -12,6 +12,8 @@ import io.smallrye.config.SmallRyeConfigBuilder;
 import io.smallrye.config.validator.BeanValidationConfigValidatorImpl;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.HashMap;
 import java.util.Map;
@@ -201,6 +203,27 @@ class LoxoneConfigValidationTest
         assertThatThrownBy( () -> buildMapping( p ) )
                 .isInstanceOf( ConfigValidationException.class )
                 .hasMessageContaining( "loxone.transport.topics.qos" );
+    }
+
+    // -------- @Max --------
+
+    @ParameterizedTest( name = "{0} = 3" )
+    @ValueSource( strings = {
+            "loxone.transport.topics.qos",
+            "loxone.transport.topics.will.qos",
+            "loxone.transport.topics.publish.value-states.qos",
+            "loxone.transport.topics.subscribe.command.qos" } )
+    @DisplayName( "qos above 2 fails @Max(2) — MQTT knows 0, 1 and 2 only" )
+    void qos_above_two_fails( String key )
+    {
+        Map< String, String > p = minimalValid();
+        p.put( key, "3" );
+
+        // The message names a publish entry by its Java name (valueStates),
+        // not by the key as written: check the reason, not the spelling.
+        assertThatThrownBy( () -> buildMapping( p ) )
+                .isInstanceOf( ConfigValidationException.class )
+                .hasMessageContaining( "qos must be less than or equal to 2" );
     }
 
     @Test

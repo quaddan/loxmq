@@ -57,7 +57,8 @@ curl -ks https://localhost:8443/q/metrics | grep '^binding_mqtt_publishes_messag
 ```
 
 If all four are fine, loxmq is fine: look elsewhere (name resolution, the
-broker, the tool that reads the topics).
+broker, the tool that reads the topics). Devices that Home Assistant should
+create by itself and does not: see 3.14.
 
 To question the **Miniserver itself** (processor load, memory, SD card,
 firmware, CAN bus…), use the **`/system` page**: it runs a diagnostic command
@@ -607,7 +608,39 @@ noticed after 30 s instead of 10.
 
 ---
 
-## 4. The toolbox
+### 3.14 Home Assistant does not create the devices
+
+Symptoms: discovery is enabled on the Home Assistant page and equipment is
+ticked, but nothing appears in Home Assistant.
+
+```bash
+curl -ks https://localhost:8443/api/v1/home-assistant \
+  | jq '{enabled, prefix, issue, error, brokerConnected, catalogAvailable, lastSync}'
+```
+
+- **"Apply" fails with "The Home Assistant data cannot be written to …"**
+  (the REST API answers `503`) — loxmq cannot write in the folder the message
+  names, for the reason it gives in brackets; nothing was changed. `warn.log`
+  says the same. On a service installation, install the service file of
+  this release: it sets `LOXMQ_DATA_DIR=/var/lib/loxmq/data`. With Docker,
+  create the `data` folder and give it to the container user
+  (`sudo chown -R 185:185 data`). Then apply again.
+- **`issue` is not `null`** — a setting discovery needs is off. Nothing new is
+  published until it is put back; what was already published stays.
+  - `batchMode`: `loxone.transport.mode` must be `SINGLE`.
+  - `type2Disabled`: add `2` to `loxone.miniserver.states-to-decode`.
+  - `willDisabled`: turn `loxone.transport.topics.will.enable` back on.
+  - `storageError`: the data file cannot be read; `error` says why (rights on
+    the data directory, a damaged file), and so does `warn.log`.
+- **`catalogAvailable` is `false`** — the structure file has not arrived yet:
+  the session with the Miniserver must be `RUNNING` (see 3.1).
+- **Rows stay "Pending synchronization" and `error` names a publication** —
+  the broker refuses it. Its access rule must let loxmq publish retained
+  messages under `<prefix>/device/#`. loxmq tries again every 5 seconds.
+- **Rows say "Published to broker" but Home Assistant shows nothing** — Home
+  Assistant listens to another prefix (the discovery prefix of its MQTT
+  integration) or its discovery is off. Look at what the broker holds under
+  `<prefix>/device/+/config` (see *Look at what the broker holds* in 4).
 
 ### Restart the service
 
@@ -796,6 +829,7 @@ messages of a production installation** without the agreement of its owner.
 | `/`          | Dashboard: both connections, health, actions                          |
 | `/states`    | States as they change, with filters                                   |
 | `/commands`  | Send a command to a control; pause the commands coming from MQTT      |
+| `/home-assistant` | Choose the equipment Home Assistant creates by itself (MQTT discovery) |
 | `/schedules` | The operating-mode calendar of the Miniserver                         |
 | `/users`     | Users and groups of the Miniserver                                    |
 | `/logs`      | Read the log files, follow them live, delete the old ones             |
@@ -833,6 +867,7 @@ Each page is described in [ADMIN.md](./ADMIN.md).
 | SD-card test, firmware check         | `POST /api/v1/sdcard/test`, `POST /api/v1/firmware/check` |
 | Log files                            | `GET /api/v1/logs`, `GET /api/v1/logs/{name}?tail=N`      |
 | Delete the old log files             | `DELETE /api/v1/logs/old`                                 |
+| Home Assistant discovery             | `GET` / `PUT /api/v1/home-assistant`                        |
 
 The calls behind the Schedules and Users pages (`/api/v1/schedules`,
 `/api/v1/users`, `/api/v1/groups`) are listed in `/q/swagger-ui`. Disabling or

@@ -7,7 +7,7 @@
 
     <groupId>com.quaddan.iot</groupId>
     <artifactId>loxmq</artifactId>
-    <version>1.3.1</version>
+    <version>1.4.0</version>
     <packaging>quarkus</packaging>
 
     <name>LoxMQ</name>
@@ -71,7 +71,7 @@
 
         <quarkus.platform.artifact-id>quarkus-bom</quarkus.platform.artifact-id>
         <quarkus.platform.group-id>io.quarkus.platform</quarkus.platform.group-id>
-        <quarkus.platform.version>3.40.1.1</quarkus.platform.version>
+        <quarkus.platform.version>3.40.2</quarkus.platform.version>
 
         <!-- Plugins -->
         <maven-compiler-plugin.version>3.16.0</maven-compiler-plugin.version>
@@ -121,6 +121,9 @@
              Integration tests run via failsafe under the `integration` profile. -->
         <skipTests>false</skipTests>
         <skipITs>true</skipITs>
+        <!-- Filled by the Quarkus plugin when it has JVM options for the unit tests;
+             empty otherwise, so that `@{argLine}` in surefire always resolves. -->
+        <argLine></argLine>
     </properties>
 
     <dependencyManagement>
@@ -370,6 +373,9 @@
                 <artifactId>quarkus-maven-plugin</artifactId>
                 <version>${quarkus.platform.version}</version>
                 <extensions>true</extensions>
+                <configuration>
+                    <jvmArgs>-Dstdout.encoding=UTF-8 -Dstderr.encoding=UTF-8</jvmArgs>
+                </configuration>
                 <!-- No <executions> block on purpose. With <packaging>quarkus</packaging>
                      + <extensions>true</extensions>, the Quarkus lifecycle already binds
                      generate-code, generate-code-tests and build ONCE each (execution ids
@@ -406,6 +412,12 @@
                 <version>${maven-surefire-plugin.version}</version>
                 <configuration>
                     <skipTests>${skipTests}</skipTests>
+                    <!-- The tests compare English texts (validation messages among them):
+                         they must not follow the language of the developer's machine.
+                         A system property set below would come too late — the JVM reads
+                         its locale once, at start. `@{argLine}` keeps what the Quarkus
+                         plugin adds there (empty by default: see the `argLine` property). -->
+                    <argLine>@{argLine} -Duser.language=en -Duser.country=US</argLine>
                     <systemPropertyVariables>
                         <java.util.logging.manager>org.jboss.logmanager.LogManager</java.util.logging.manager>
                         <maven.home>${maven.home}</maven.home>
@@ -489,6 +501,22 @@
                                      SRCFG00050 "does not map to any root". -->
                                 <quarkus.test.arg-line>-Dloxone.boot.auto-start=false -Dloxone.miniserver.firmware-check.automatic=false -Dloxone.transport.security.credentials.enable=false -Dloxone.miniserver.security.credentials.user=ZmFrZV91c2Vy -Dloxone.miniserver.security.credentials.password=ZmFrZV9wYXNz</quarkus.test.arg-line>
                             </systemPropertyVariables>
+                            <!-- The JVM of the integration tests must not write a log file of
+                                 its own. The launcher takes the path of the program's log from
+                                 this JVM's settings (target/test.log, from the test
+                                 application.yaml), deletes that file before each program, then
+                                 waits for "Listening on" in it. With this JVM writing there too,
+                                 the file stays open: on Windows it cannot be deleted, the
+                                 launcher finds the line of the PREVIOUS program and the tests
+                                 start before the new one listens ("Connection refused").
+                                 An environment variable, NOT a system property: the launcher
+                                 hands this JVM's `quarkus.*` system properties to the program,
+                                 after its own `-Dquarkus.log.file.enabled=true` — the program
+                                 then wrote no log and every class waited 60 s for it. The
+                                 program inherits the variable too, but its `-D` outranks it. -->
+                            <environmentVariables>
+                                <QUARKUS_LOG_FILE_ENABLED>false</QUARKUS_LOG_FILE_ENABLED>
+                            </environmentVariables>
                         </configuration>
                     </execution>
                 </executions>

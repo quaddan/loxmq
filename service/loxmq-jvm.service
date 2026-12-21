@@ -62,6 +62,7 @@ Environment = "LOG_DIR=/var/lib/loxmq/logs"
 # redirects to the writable path (cf. ReadWritePaths below; the directory
 # is created at installation time, see service/README.md).
 Environment = "CACHE_DIR=/var/lib/loxmq/cache"
+Environment = "LOXMQ_DATA_DIR=/var/lib/loxmq/data"
 
 # Stdout + stderr to journald — `journalctl -u loxmq-jvm.service`
 # is the canonical observation channel referenced by ARCHITECTURE.md §12

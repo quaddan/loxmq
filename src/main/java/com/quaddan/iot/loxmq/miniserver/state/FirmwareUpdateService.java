@@ -6,6 +6,7 @@
 package com.quaddan.iot.loxmq.miniserver.state;
 
 import com.quaddan.iot.loxmq.config.LoxoneConfig;
+import com.quaddan.iot.loxmq.miniserver.bootstrap.BootstrapOrchestrator;
 import com.quaddan.iot.loxmq.miniserver.identity.MiniserverGeneration;
 import com.quaddan.iot.loxmq.miniserver.identity.MiniserverIdentity;
 import com.quaddan.iot.loxmq.miniserver.identity.MiniserverVersion;
@@ -39,7 +40,9 @@ import java.util.regex.Pattern;
  * matching the connected Miniserver's generation, reads its
  * {@code <LatestRelease Version="…">} — a packed 8-digit integer read in pairs
  * ({@code 17000331} → {@code 17.0.3.31}) — and compares it with the installed
- * {@link MiniserverVersion}. The result is stashed for {@link #status()}.
+ * {@link MiniserverVersion}, read again from the Miniserver for each check
+ * ({@link BootstrapOrchestrator#refreshIdentity()}). The result is stashed for
+ * {@link #status()}.
  *
  * <h3>Generation → update channel</h3>
  * <ul>
@@ -85,6 +88,9 @@ public class FirmwareUpdateService
     @Inject
     DiagnosticsRunner diagnostics;
 
+    @Inject
+    BootstrapOrchestrator bootstrap;
+
     private final HttpClient http = HttpClient.newBuilder()
                                               .connectTimeout( Duration.ofSeconds( 8 ) )
                                               .build();
@@ -129,7 +135,7 @@ public class FirmwareUpdateService
             {
                 return Optional.empty();   // no identity yet — nothing to compare against
             }
-            MiniserverIdentity id        = idOpt.get();
+            MiniserverIdentity id        = installedNow( idOpt.get() );
             MiniserverVersion  installed = id.version();
             String             channel   = channelFor( id.generation() );
 
@@ -169,6 +175,28 @@ public class FirmwareUpdateService
     // ============================================================
     //  Internals
     // ============================================================
+
+    /**
+     * The identity as the Miniserver gives it now, read again before each
+     * comparison: the version held was read by the bootstrap, and a Miniserver
+     * updated while loxmq runs comes back through a reconnection that does not
+     * run the bootstrap again — the check then compared the old version (an
+     * update reported as still available until loxmq was restarted). When the
+     * Miniserver cannot be asked, the identity held is used, as before.
+     */
+    private MiniserverIdentity installedNow( MiniserverIdentity held )
+    {
+        try
+        {
+            return bootstrap.refreshIdentity();
+        }
+        catch ( RuntimeException e )
+        {
+            LOG.warnf( "Firmware check: could not read the installed version again (%s) — comparing %s, read earlier",
+                       LogText.reason( e ), held.version() );
+            return held;
+        }
+    }
 
     /** Map the detected hardware generation to Loxone's update-channel {@code type}. */
     private static String channelFor( MiniserverGeneration generation )

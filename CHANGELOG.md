@@ -7,7 +7,93 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning 2.0](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.4.0] - 2026-12-21
+
+> **Upgrading a service installation: install the new service file too.** It
+> tells loxmq where to keep the Home Assistant selection
+> (`LOXMQ_DATA_DIR=/var/lib/loxmq/data`). Without it loxmq would write under
+> `/opt/loxmq`, which the service cannot write to, and enabling discovery
+> would fail.
+>
+> ```bash
+> sudo cp loxmq-native.service /etc/systemd/system/
+> sudo systemctl daemon-reload
+> sudo systemctl restart loxmq-native.service
+> ```
+>
+> Use `loxmq-jvm.service` for the Java version. **Docker:** the Compose file
+> now mounts a `data` folder next to `logs` and `cache`; create it, owned by
+> the container user (`sudo chown -R 185:185 data`).
+
+### New
+
+- **Home Assistant can create the Loxone devices by itself** (MQTT
+  discovery). On the new **Home Assistant** page, choose the equipment,
+  preview what will be added, updated or removed, and apply. Off until you
+  switch it on.
+- Supported: sensors (`InfoOnlyAnalog`, `InfoOnlyDigital`, the latter
+  optionally shown as a window), switches, dimmers, colour lights
+  (`ColorPickerV2`: brightness, white temperature, and colour for RGB and
+  Lumitech circuits), lighting moods as scenes, blinds with their position
+  and tilt (`Jalousie`), garage doors and gates (`Gate`), heating-only or
+  cooling-only thermostats (`IRoomControllerV2`), meters, window and door
+  monitors, schedules, alarm clocks, Tracker logs, NFC Code Touch readers,
+  energy flow monitors, sliders, pushbuttons, and one button per group action
+  of the central gate, blind and lighting controls. Equipment that needs a
+  security code cannot be controlled from Home Assistant.
+- **A renamed control keeps its device** in Home Assistant. A device is shown
+  available only while loxmq and the Miniserver are both online.
+- **Nothing is left behind on the broker**: the selection and the list of
+  what loxmq published are kept on disk, through restarts and broker outages.
+  Unticking an equipment, or disabling discovery, removes it from Home
+  Assistant; the selection is kept.
+- Development, staging and production each have their own selection and
+  prefix. The prefix comes from `LOXMQ_DISCOVERY_PREFIX` (default
+  `homeassistant`) and can be changed on the page; changing it moves the
+  published devices.
+- Discovery needs the default MQTT settings: one topic per state (`SINGLE`),
+  numeric states (type 2) and the last will. Colour lights, lighting moods,
+  Tracker logs and the state of each door or window also need the text states
+  (type 3).
+- New settings: `loxone.discovery.prefix`, `loxone.discovery.data-directory`
+  (`LOXMQ_DATA_DIR`) and `loxone.management.home-assistant-page-visible`
+  (`false` hides the page).
+
+### Changed
+
+- The service files and the Compose file keep the discovery data in
+  `/var/lib/loxmq/data` (see the note above).
+- A QoS above 2 in the settings is now refused when loxmq starts, with a clear
+  message. Before, it was accepted and failed later, at the first use.
+- The log viewer (`/logs`) now opens with **auto (1s)** enabled. The selected
+  file refreshes every second until you uncheck the option.
+
+### Fixed
+
+- **The firmware check kept the version of the Miniserver read when loxmq
+  started.** After an update of the Miniserver while loxmq was running, the
+  dashboard still showed the former version and **Check firmware** still said
+  an update was available, until loxmq was restarted. Each check now asks the
+  Miniserver for its version first; the dashboard shows the new one.
+
+### Documentation
+
+- ADMIN: the Home Assistant page, step by step, with what each kind of
+  equipment gives in Home Assistant. The README shows the page.
+- RUNBOOK 3.14 (Home Assistant does not create the devices) and a FAQ answer
+  on discovery.
+- INSTALL, the Docker Hub page and the service README: the new `data` folder.
+  SECURITY: what the Home Assistant page allows without a login.
+
+### Maintenance
+
+- New tests for discovery: the list of equipment offered, stable identities,
+  what is kept on disk, a publication the broker does not confirm, changes
+  made at the same time; an integration test with a real Mosquitto broker for
+  publication and removal.
+- The unit and integration tests now also run on Windows. Line endings are
+  fixed by the repository, whatever the settings of the machine.
+- Build tools updated.
 
 ## [1.3.1] - 2026-12-01
 
@@ -783,7 +869,7 @@ Build and development:
 - `README.md` — Docker Pulls badge; the Docker section points at Docker
   Hub. `INSTALL.md` §8 — same registry switch and measured sizes.
 
-[Unreleased]: https://github.com/quaddan/loxmq/compare/v1.3.1...HEAD
+[1.4.0]: https://github.com/quaddan/loxmq/compare/v1.3.1...v1.4.0
 [1.3.1]: https://github.com/quaddan/loxmq/compare/v1.3.0...v1.3.1
 [1.3.0]: https://github.com/quaddan/loxmq/compare/v1.2.1...v1.3.0
 [1.2.1]: https://github.com/quaddan/loxmq/compare/v1.2.0...v1.2.1

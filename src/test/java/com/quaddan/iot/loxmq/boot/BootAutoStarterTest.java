@@ -311,9 +311,15 @@ class BootAutoStarterTest
                 public java.util.Optional< String > publicHost() { return java.util.Optional.empty(); }
 
                 @Override
+                public boolean homeAssistantPageVisible() { return true; }
+
+                @Override
                 public Management.DefaultTheme defaultTheme() { return Management.DefaultTheme.AUTO; }
             };
         }
+
+        @Override
+        public Discovery discovery() { return null; }
 
         @Override
         public Miniserver miniserver() { return null; }

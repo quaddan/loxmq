@@ -8,9 +8,9 @@
 #
 # ─ Quick start ──────────────────────────────────────────────────────────────
 #   cp .env.example .env                  # then edit .env (hosts, creds, app id)
-#   mkdir -p certs logs cache config      # certs go in ./certs
+#   mkdir -p certs logs cache data config      # certs go in ./certs
 #   cp fullchain.pem privkey.pem certs/   # YOUR TLS cert + key (prod = HTTPS)
-#   sudo chown -R 185:185 logs cache      # container runs as uid/gid 185
+#   sudo chown -R 185:185 logs cache data      # container runs as uid/gid 185
 #   docker compose -f docker-compose.published.yml pull
 #   docker compose -f docker-compose.published.yml up -d
 #
@@ -53,6 +53,7 @@ services:
       # behave identically regardless of their own image defaults — the mounts
       # below target exactly these paths.
       LOXONE_CERT_DIR: /opt/loxmq/certs
+      LOXMQ_DATA_DIR: /var/lib/loxmq/data
       LOG_DIR: /var/lib/loxmq/logs
       CACHE_DIR: /var/lib/loxmq/cache
 
@@ -68,6 +69,7 @@ services:
       - ${LOXMQ_LOGS_DIR:-./logs}:/var/lib/loxmq/logs
       # On-disk LoxAPP3 Structure-File cache (cache/<app.id>/).
       - ${LOXMQ_CACHE_DIR:-./cache}:/var/lib/loxmq/cache
+      - ${LOXMQ_DATA_HOST_DIR:-./data}:/var/lib/loxmq/data
       # OPTIONAL runtime config override: an application.yaml here overrides any
       # RUNTIME key (hosts, log levels, intervals…). Build-time keys (TLS wiring,
       # profile) are baked into the image and cannot be changed this way. Leave

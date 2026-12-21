@@ -96,3 +96,39 @@ the fix.
   Docker is running.
 - A test that waits for a fixed time (`sleep`) and sometimes fails: make it
   wait for the result itself instead of a duration.
+
+`HomeAssistantDiscoveryIT` runs the discovery API against a fake Miniserver and a real
+Mosquitto broker. It saves a selection offline, checks the retained declaration on a
+new subscription, moves the declaration to `iot/homeassistant` after an offline edit,
+and checks the withdrawal and the retained announcement at its new topic.
+The discovery tests also exercise independent dev, staging and prod preferences and
+announcement ownership on one data directory and app ID, plus refusal of a dashboard
+update addressed to another environment.
+The discovery unit tests cover recovery after an unacknowledged publish, concurrent edits,
+reconnection during an acknowledgement, incompatible settings, secured controls and
+invalid journals. `CommandsPageIT` and `LiveStatesPageIT` check that the extended control
+metadata still serializes correctly in native mode.
+
+The discovery integration fixture also sends a type 3 lighting mood list and a dimmer
+position. The test selects a light and a scene through the API, reads both MQTT
+declarations and checks the decrypted scene activation and light-off commands.
+The same native test selects a nested ColorPickerV2 channel, reads its published
+temperature bounds and sends a brightness adjustment. The fake Miniserver verifies
+that the command preserves the white temperature from its type 3 feedback.
+An additional blind fixture publishes position and tilt through separate type 2
+states. The test reads the retained feedback on both advertised topics and verifies
+open, close, stop, absolute position and slat commands at the fake Miniserver.
+The meter fixture checks a single selection with four sensor components, including
+a reverse index, the individual units, a live numeric value and withdrawal of the
+whole device on deselection.
+The schedules, alarm clock, Tracker, NFC reader, energy monitor, slider and
+pushbutton fixtures check the advertised entities, their retained feedback and
+the MQTT commands received by the simulated Miniserver.
+The central control fixtures check each advertised button against the command
+registry and verify that pressing it sends the expected command to the central
+control on the fake Miniserver. Deselecting the central control withdraws its device.
+The window monitor fixture checks grouped discovery, numeric counters, individual
+opening names and retained feedback on the advertised numeric and text topics.
+The same fixture exercises gate open, stop and close and a thermostat comfort
+setpoint command. The MQTT observer reads the gate position and room temperature
+on their declared state topics, and the fake Miniserver checks the commands.

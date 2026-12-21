@@ -111,6 +111,7 @@ French / English / German, light or dark theme, usable on a phone:
 | `/`          | Dashboard: connection to the Miniserver and to the broker, health, actions |
 | `/states`    | Watch the Miniserver states live, filter by room / category / name         |
 | `/commands`  | Send a command to a control; pause the processing of MQTT commands         |
+| `/home-assistant` | Select Loxone equipment for MQTT discovery in Home Assistant and preview its entities |
 | `/schedules` | Edit the Miniserver operating-mode calendar                                |
 | `/users`     | Manage Miniserver users and groups                                         |
 | `/logs`      | Read the log files, follow them live, delete old ones                      |
@@ -141,6 +142,10 @@ Hosts, identifiers and names are made up: the pages are real, the installation t
 **Commands** (`/commands`)
 
 ![loxmq — commands](assets/screenshots/commands.webp)
+
+**Home Assistant** (`/home-assistant`)
+
+![loxmq — Home Assistant](assets/screenshots/home-assistant.webp)
 
 **Schedules** (`/schedules`)
 
@@ -180,7 +185,8 @@ step: [INSTALL.md](./INSTALL.md#quick-install--prebuilt-native-binary).
 
 ```bash
 cp .env.example .env                 # then edit: hosts, credentials, your own app id
-mkdir -p certs logs cache config     # put your TLS certificate + key in ./certs
+mkdir -p certs logs cache data config     # put your TLS certificate + key in ./certs
+sudo chown 185:185 logs cache data       # writable directories for the container user
 docker compose -f docker-compose.published.yml up -d
 ```
 

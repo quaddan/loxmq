@@ -168,6 +168,17 @@ Raise your alert on `off` or `unavailable` held for a minute and a half or
 so: a reconnection that takes a second, or a restart of the Miniserver (a
 little over a minute), then does not trigger it.
 
+### Can Home Assistant create the Loxone devices by itself?
+
+Yes, for the equipment you choose: open the **Home Assistant** page, tick
+**Enable discovery**, tick the equipment and click **Apply**. Home Assistant
+then creates the devices by itself (MQTT discovery), with their commands, and
+shows them unavailable while loxmq or the Miniserver is offline. Renaming a
+control in Loxone Config keeps the device. The prefix on the page must be the
+one Home Assistant listens to (`homeassistant` by default). The steps and the
+list of supported equipment are in [ADMIN.md](./ADMIN.md#home-assistant--home-assistant);
+if nothing appears, see RUNBOOK 3.14.
+
 ### My command is ignored — "Retained message dropped"
 
 You published the command with the **retain** flag. loxmq ignores retained

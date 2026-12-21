@@ -268,6 +268,9 @@ class ApplicationSmokeTest
             POST   /api/v1/users/{uuid}/nfc
             DELETE /api/v1/users/{uuid}/nfc/{tagId}
             GET    /commands
+            GET    /home-assistant
+            GET    /api/v1/home-assistant
+            PUT    /api/v1/home-assistant
             GET    /logs
             GET    /schedules
             GET    /states

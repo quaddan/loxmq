@@ -8,6 +8,7 @@ package com.quaddan.iot.loxmq.transport.subscribe;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.quaddan.iot.loxmq.config.LoxoneConfig;
+import com.quaddan.iot.loxmq.discovery.ColorLightCommands;
 import com.quaddan.iot.loxmq.miniserver.command.MiniserverApiConnectorSetCommand;
 import com.quaddan.iot.loxmq.miniserver.command.MiniserverApiConnectorSetCommandEvent;
 import com.quaddan.iot.loxmq.miniserver.command.MiniserverCommand;
@@ -151,6 +152,8 @@ public class CommandSubscriber
     MqttMetrics  metrics;
     @Inject
     InboundCommandGate gate;
+    @Inject
+    ColorLightCommands colorLights;
 
     @Inject
     Event< MiniserverCommandEvent >                commandEvent;
@@ -542,7 +545,13 @@ public class CommandSubscriber
         LOG.tracef( "Command arrived. Topic ⇨ %s ⏏ Message ⇨ %s", topic, LogText.oneLine( body ) );
         try
         {
-            MiniserverCommand cmd     = jsonMapper.readValue( body, MiniserverCommand.class );
+            var message = jsonMapper.readTree( body );
+            MiniserverCommand cmd;
+            if ( message != null && message.has( "ha_light" ) && !message.has( "command" ) )
+            {
+                cmd = colorLights.resolve( message.path( "uuid" ).asText( "" ), message.path( "ha_light" ).asText( "" ) );
+            }
+            else { cmd = jsonMapper.treeToValue( message, MiniserverCommand.class ); }
             String            problem = cmd == null ? "no command in the message" : cmd.problem();
             if ( problem != null )
             {
@@ -552,6 +561,10 @@ public class CommandSubscriber
             }
             commandEvent.fire( new MiniserverCommandEvent( cmd ) );
             COMMANDS_LOG.infof( "%s|QUEUED|%s", topic, LogText.oneLine( body ) );
+        }
+        catch ( IllegalArgumentException e )
+        {
+            dropMalformed( topic, body, LogText.reason( e ) );
         }
         catch ( JsonProcessingException e )
         {

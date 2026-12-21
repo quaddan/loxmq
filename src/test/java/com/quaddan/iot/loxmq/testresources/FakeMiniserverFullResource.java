@@ -278,6 +278,24 @@ public final class FakeMiniserverFullResource implements QuarkusTestResourceLife
     /** Extra application settings asked by the IT through
      *  {@code @QuarkusTestResource(initArgs = …)} — returned by
      *  {@link #start()} together with the fake's own host and port. */
+    public static final String CENTRAL_GATE = "1d000001-0000-0001-aaaaaaaaaaaaaaaa";
+    public static final String CENTRAL_BLINDS = "1d000002-0000-0001-aaaaaaaaaaaaaaaa";
+    public static final String CENTRAL_LIGHTS = "1d000003-0000-0001-aaaaaaaaaaaaaaaa";
+    public static final String WINDOW_MONITOR = "1c000001-0000-0001-aaaaaaaaaaaaaaaa";
+    public static final String WINDOW_OPEN = "1c000002-0000-0001-aaaaaaaaaaaaaaaa";
+    public static final String WINDOW_STATES = "1c000003-0000-0001-aaaaaaaaaaaaaaaa";
+    public static final String CLIMATE_ACTION = "1b000003-0000-0001-aaaaaaaaaaaaaaaa";
+    public static final String CLIMATE_ACTUAL = "1b000004-0000-0001-aaaaaaaaaaaaaaaa";
+    public static final String GATE_ACTION = "1b000001-0000-0001-aaaaaaaaaaaaaaaa";
+    public static final String GATE_POSITION = "1b000002-0000-0001-aaaaaaaaaaaaaaaa";
+    public static final String METER_ACTION = "1a000008-0000-0001-aaaaaaaaaaaaaaaa";
+    public static final String METER_ACTUAL = "1a000009-0000-0001-aaaaaaaaaaaaaaaa";
+    public static final String BLIND_ACTION = "1a000005-0000-0001-aaaaaaaaaaaaaaaa";
+    public static final String BLIND_POSITION = "1a000006-0000-0001-aaaaaaaaaaaaaaaa";
+    public static final String BLIND_TILT = "1a000007-0000-0001-aaaaaaaaaaaaaaaa";
+    public static final String COLOR_ACTION = "1a000002-0000-0001-aaaaaaaaaaaaaaaa/AI2";
+    public static final String COLOR_STATE = "1a000004-0000-0001-aaaaaaaaaaaaaaaa";
+    private boolean lightingFixture;
     private final Map< String, String > extraConfig = new java.util.HashMap<>();
 
     @Override
@@ -287,6 +305,7 @@ public final class FakeMiniserverFullResource implements QuarkusTestResourceLife
         if ( initArgs != null )
         {
             extraConfig.putAll( initArgs );
+            lightingFixture = Boolean.parseBoolean( extraConfig.remove( "lightingFixture" ) );
         }
     }
 
@@ -346,7 +365,7 @@ public final class FakeMiniserverFullResource implements QuarkusTestResourceLife
                                  "Code":"200"}}""".formatted( validUntil );
             // LoxAPP3 fixture enriched to exercise
             // LoxApp3MetadataResolver. The `lastModified` is bumped
-            // to "2026-05-25 18:00:00" to invalidate any leftover
+            // to "2026-12-02 00:00:00" to invalidate any leftover
             // cache entry from a previous fixture revision.
             //
             // Minimal structure covering the 3 levels LiveStatesPageIT
@@ -355,9 +374,9 @@ public final class FakeMiniserverFullResource implements QuarkusTestResourceLife
             // back to "{\"rooms\":[],...}" — the regression this IT
             // catches).
             String loxAppVersionReply = """
-                                        {"LL":{"control":"jdev/sps/LoxAPPversion3","value":"2026-05-25 18:00:00","Code":"200"}}""";
+                                        {"LL":{"control":"jdev/sps/LoxAPPversion3","value":"2026-12-02 00:00:00","Code":"200"}}""";
             String loxApp3Reply = """
-                                  {"lastModified":"2026-05-25 18:00:00",\
+                                  {"lastModified":"2026-12-02 00:00:00",\
                                   "msInfo":{"serialNr":"50:4F:94:AA:BB:CC"},\
                                   "rooms":{\
                                   "0a000001-0000-0001-aaaaaaaaaaaaaaaa":{"name":"Salon"}},\
@@ -365,12 +384,63 @@ public final class FakeMiniserverFullResource implements QuarkusTestResourceLife
                                   "0a000002-0000-0001-aaaaaaaaaaaaaaaa":{"name":"Temperature"}},\
                                   "controls":{\
                                   "0a000003-0000-0001-aaaaaaaaaaaaaaaa":{\
-                                  "name":"Sonde Salon",\
+                                  "name":"Sonde Salon","type":"InfoOnlyAnalog",\
                                   "room":"0a000001-0000-0001-aaaaaaaaaaaaaaaa",\
                                   "cat":"0a000002-0000-0001-aaaaaaaaaaaaaaaa",\
                                   "details":{"format":"%.1f\\u00b0C"},\
                                   "states":{"value":"0a000004-0000-0001-aaaaaaaaaaaaaaaa"}}},\
                                   "fixture":"fake LoxAPP3.json contents"}""";
+            String structure = loxApp3Reply;
+            if ( lightingFixture )
+            {
+                var root = new io.vertx.core.json.JsonObject( structure );
+                var controls = root.getJsonObject( "controls" );
+                controls.put( "1a000001-0000-0001-aaaaaaaaaaaaaaaa", new io.vertx.core.json.JsonObject()
+                        .put( "type", "Dimmer" ).put( "name", "Lamp" )
+                        .put( "states", new io.vertx.core.json.JsonObject().put( "position", AUTO_VALUE_STATE_UUID ) ) );
+                controls.put( "1a000002-0000-0001-aaaaaaaaaaaaaaaa", new io.vertx.core.json.JsonObject()
+                        .put( "type", "LightControllerV2" ).put( "name", "Lighting" )
+                        .put( "states", new io.vertx.core.json.JsonObject().put( "moodList", "1a000003-0000-0001-aaaaaaaaaaaaaaaa" ) ) );
+                controls.getJsonObject( "1a000002-0000-0001-aaaaaaaaaaaaaaaa" ).put( "subControls",
+                        new io.vertx.core.json.JsonObject().put( COLOR_ACTION, new io.vertx.core.json.JsonObject()
+                                .put( "name", "RGB strip" ).put( "type", "ColorPickerV2" ).put( "uuidAction", COLOR_ACTION )
+                                .put( "details", new io.vertx.core.json.JsonObject().put( "pickerType", "Rgb" )
+                                        .put( "TWMin", 2200 ).put( "TWMax", 7200 ) )
+                                .put( "states", new io.vertx.core.json.JsonObject().put( "color", COLOR_STATE ) ) ) );
+                controls.put( BLIND_ACTION, new io.vertx.core.json.JsonObject().put( "type", "Jalousie" ).put( "name", "Blind" )
+                        .put( "details", new io.vertx.core.json.JsonObject().put( "animation", 0 ) )
+                        .put( "states", new io.vertx.core.json.JsonObject().put( "position", BLIND_POSITION ).put( "shadePosition", BLIND_TILT ) ) );
+                controls.put( CENTRAL_GATE, centralControl( "CentralGate", "All gates", GATE_ACTION ) );
+                controls.put( CENTRAL_BLINDS, centralControl( "CentralJalousie", "All blinds", BLIND_ACTION ) );
+                controls.put( CENTRAL_LIGHTS, centralControl( "CentralLightController", "All lights", "1a000002-0000-0001-aaaaaaaaaaaaaaaa" ) );
+                var windows = new io.vertx.core.json.JsonArray()
+                        .add( new io.vertx.core.json.JsonObject().put( "uuid", "front" ).put( "name", "Front door" ) )
+                        .add( new io.vertx.core.json.JsonObject().put( "name", "Skylight" ).put( "installPlace", "Roof" ) );
+                controls.put( WINDOW_MONITOR, new io.vertx.core.json.JsonObject().put( "type", "WindowMonitor" ).put( "name", "Openings" )
+                        .put( "details", new io.vertx.core.json.JsonObject().put( "windows", windows ) )
+                        .put( "states", new io.vertx.core.json.JsonObject().put( "numOpen", WINDOW_OPEN ).put( "windowStates", WINDOW_STATES ) ) );
+                controls.put( METER_ACTION, new io.vertx.core.json.JsonObject().put( "type", "Meter" ).put( "name", "Grid meter" )
+                        .put( "details", new io.vertx.core.json.JsonObject().put( "actualFormat", "%.0fW" ).put( "totalFormat", "%.1fkWh" ) )
+                        .put( "states", new io.vertx.core.json.JsonObject().put( "actual", METER_ACTUAL )
+                                .put( "total", "1a00000a-0000-0001-aaaaaaaaaaaaaaaa" )
+                                .put( "totalNeg", "1a00000b-0000-0001-aaaaaaaaaaaaaaaa" )
+                                .put( "totalDay", "1a00000c-0000-0001-aaaaaaaaaaaaaaaa" )
+                                .put( "jLocked", "1a00000d-0000-0001-aaaaaaaaaaaaaaaa" ) ) );
+                controls.put( GATE_ACTION, new io.vertx.core.json.JsonObject().put( "type", "Gate" ).put( "name", "Garage" )
+                        .put( "details", new io.vertx.core.json.JsonObject().put( "animation", 0 ) )
+                        .put( "states", new io.vertx.core.json.JsonObject().put( "position", GATE_POSITION ) ) );
+                root.getJsonObject( "msInfo" ).put( "tempUnit", 0 );
+                controls.put( CLIMATE_ACTION, new io.vertx.core.json.JsonObject().put( "type", "IRoomControllerV2" ).put( "name", "Office" )
+                        .put( "details", new io.vertx.core.json.JsonObject().put( "possibleCapabilities", 1 )
+                                .put( "connectedInputs", 0 ).put( "format", "%.1f°" ) )
+                        .put( "states", new io.vertx.core.json.JsonObject().put( "tempActual", CLIMATE_ACTUAL )
+                                .put( "comfortTemperature", "1b000005-0000-0001-aaaaaaaaaaaaaaaa" )
+                                .put( "tempTarget", "1b000006-0000-0001-aaaaaaaaaaaaaaaa" )
+                                .put( "operatingMode", "1b000007-0000-0001-aaaaaaaaaaaaaaaa" ) ) );
+                addEquipment( controls );
+                structure = root.encode();
+            }
+            final String structureReply = structure;
             String enableBinReply = """
                                     {"LL":{"control":"jdev/sps/enablebinstatusupdate","value":"1","Code":"200"}}""";
 
@@ -519,7 +589,7 @@ public final class FakeMiniserverFullResource implements QuarkusTestResourceLife
                                                                     }
                                                                     else if ( text.contains( "data/LoxAPP3.json" ) )
                                                                     {
-                                                                        sendStructureFile( ws, loxApp3Reply );
+                                                                        sendStructureFile( ws, structureReply );
                                                                     }
                                                                     else if ( text.contains( "enablebinstatusupdate" ) )
                                                                     {
@@ -540,6 +610,20 @@ public final class FakeMiniserverFullResource implements QuarkusTestResourceLife
                                                                         ws.writeBinaryMessage( buildValueStateHeader( 24 ) );
                                                                         ws.writeBinaryMessage( buildSingleValueStatePayload(
                                                                                 AUTO_VALUE_STATE_UUID, AUTO_VALUE_STATE_VALUE ) );
+                                                                        if ( lightingFixture )
+                                                                        {
+                                                                            sendTextState( ws, "1a000003-0000-0001-aaaaaaaaaaaaaaaa", "[{\"id\":7,\"name\":\"Cinéma\"}]" );
+                                                                            sendTextState( ws, COLOR_STATE, "temp(70,3200)" );
+                                                                            sendTextState( ws, WINDOW_STATES, "17,4" );
+                                                                            sendEquipmentStates( ws );
+                                                                            ws.writeBinaryMessage( buildValueStateHeader( 144 ) );
+                                                                            ws.writeBinaryMessage( buildSingleValueStatePayload( BLIND_POSITION, 0.75 )
+                                                                                    .appendBuffer( buildSingleValueStatePayload( BLIND_TILT, 0.20 ) )
+                                                                                    .appendBuffer( buildSingleValueStatePayload( WINDOW_OPEN, 1 ) )
+                                                                                    .appendBuffer( buildSingleValueStatePayload( METER_ACTUAL, 441.5 ) )
+                                                                                    .appendBuffer( buildSingleValueStatePayload( GATE_POSITION, 0.25 ) )
+                                                                                    .appendBuffer( buildSingleValueStatePayload( CLIMATE_ACTUAL, 21.5 ) ) );
+                                                                        }
                                                                     }
                                                                     // Anything else (keepalive, post-RUNNING traffic we
                                                                     // don't model) — silently absorb. The binding won't
@@ -813,6 +897,75 @@ public final class FakeMiniserverFullResource implements QuarkusTestResourceLife
     {
         ByteBuffer bb = ByteBuffer.allocate( 24 ).order( ByteOrder.LITTLE_ENDIAN );
 
+        putUuid( bb, uuid );
+        bb.putDouble( value );
+        return Buffer.buffer( bb.array() );
+    }
+
+    public static String equipmentUuid( int n )
+    {
+        return "1e%06x-0000-0001-aaaaaaaaaaaaaaaa".formatted( n );
+    }
+
+    private static io.vertx.core.json.JsonObject equipment( String type, int base, String... stateNames )
+    {
+        var states = new io.vertx.core.json.JsonObject();
+        for ( int i = 0; i < stateNames.length; i++ ) { states.put( stateNames[i], equipmentUuid( base + i + 1 ) ); }
+        return new io.vertx.core.json.JsonObject().put( "type", type ).put( "name", type ).put( "states", states );
+    }
+
+    private static void addEquipment( io.vertx.core.json.JsonObject controls )
+    {
+        controls.put( equipmentUuid( 100 ), equipment( "Daytimer", 100, "value", "mode", "needsActivation", "override" )
+                .put( "details", new io.vertx.core.json.JsonObject().put( "analog", false ) ) );
+        var roomSchedule = equipment( "IRCV2Daytimer", 200, "value", "mode", "needsActivation" )
+                .put( "details", new io.vertx.core.json.JsonObject().put( "analog", true ).put( "format", "%.1f°" ) );
+        controls.getJsonObject( CLIMATE_ACTION ).put( "subControls", new io.vertx.core.json.JsonObject().put( equipmentUuid( 200 ), roomSchedule ) );
+        controls.put( equipmentUuid( 300 ), equipment( "AlarmClock", 300, "isAlarmActive", "isEnabled", "nextEntryTime" ) );
+        controls.put( equipmentUuid( 400 ), equipment( "Tracker", 400, "entries" ) );
+        var node = new io.vertx.core.json.JsonObject().put( "title", "Grid node" ).put( "uuid", equipmentUuid( 508 ) )
+                .put( "actualEfmState", equipmentUuid( 503 ) );
+        controls.put( equipmentUuid( 500 ), equipment( "EFM", 500, "Gpwr", "Ppwr", "actual0" )
+                .put( "details", new io.vertx.core.json.JsonObject().put( "actualFormat", "%.0f W" )
+                        .put( "nodes", new io.vertx.core.json.JsonArray().add( node ) ) ) );
+        controls.put( equipmentUuid( 600 ), equipment( "NfcCodeTouch", 600, "deviceState", "keyPadAuthType", "lastcode", "historyDate" )
+                .put( "details", new io.vertx.core.json.JsonObject().put( "accessOutputs", new io.vertx.core.json.JsonObject().put( "q2", "Test output" ) ) ) );
+        controls.put( equipmentUuid( 700 ), equipment( "Slider", 700, "value", "error" )
+                .put( "details", new io.vertx.core.json.JsonObject().put( "min", -5 ).put( "max", 25 )
+                        .put( "step", 0.5 ).put( "format", "%.1f °C" ) ) );
+        controls.put( equipmentUuid( 800 ), equipment( "Pushbutton", 800, "active" ) );
+    }
+
+    private static void sendEquipmentStates( ServerWebSocket ws )
+    {
+        sendTextState( ws, equipmentUuid( 401 ), "First\u0014line|Second" );
+        var values = Buffer.buffer();
+        Map.of( 101, 1.0, 201, 57648.0, 301, 1.0, 501, -120.0, 503, 35.0, 601, 0.0, 701, 18.5, 801, 0.0 )
+                .forEach( ( n, value ) -> values.appendBuffer( buildSingleValueStatePayload( equipmentUuid( n ), value ) ) );
+        ws.writeBinaryMessage( buildValueStateHeader( values.length() ) );
+        ws.writeBinaryMessage( values );
+    }
+
+    private static io.vertx.core.json.JsonObject centralControl( String type, String name, String member )
+    {
+        var controls = new io.vertx.core.json.JsonArray().add( new io.vertx.core.json.JsonObject().put( "uuid", member ).put( "id", 1 ) );
+        return new io.vertx.core.json.JsonObject().put( "type", type ).put( "name", name )
+                .put( "details", new io.vertx.core.json.JsonObject().put( "controls", controls ) );
+    }
+
+    private static void sendTextState( ServerWebSocket ws, String uuid, String value )
+    {
+        byte[] text = value.getBytes( StandardCharsets.UTF_8 );
+        ByteBuffer bb = ByteBuffer.allocate( 36 + ( text.length + 3 ) / 4 * 4 ).order( ByteOrder.LITTLE_ENDIAN );
+        putUuid( bb, uuid );
+        bb.position( 32 );
+        bb.putInt( text.length ).put( text );
+        ws.writeBinaryMessage( buildHeader( 3, false, bb.capacity() ) );
+        ws.writeBinaryMessage( Buffer.buffer( bb.array() ) );
+    }
+
+    private static void putUuid( ByteBuffer bb, String uuid )
+    {
         // Parse "xxxxxxxx-xxxx-xxxx-xxxxxxxxxxxxxxxx" into the 4 fields
         // (matching MessageHelper.getUUID's read order).
         String[] parts = uuid.split( "-" );
@@ -835,7 +988,5 @@ public final class FakeMiniserverFullResource implements QuarkusTestResourceLife
             int b = Integer.parseInt( parts[ 3 ].substring( i * 2, i * 2 + 2 ), 16 );
             bb.put( ( byte ) b );
         }
-        bb.putDouble( value );
-        return Buffer.buffer( bb.array() );
     }
 }

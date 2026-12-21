@@ -17,6 +17,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
 import java.util.List;
 import java.util.regex.Pattern;
 
@@ -41,9 +43,16 @@ import java.util.regex.Pattern;
  * before the program starts and after the tests of the class have run.
  *
  * <p>The program starts a new {@code error.log} at each start and renames the
- * previous one; the guard follows the file it remembered through that rename,
- * so the lines a program wrote while stopping are checked too. Only the very
- * last stop of the run is not covered.
+ * previous one ({@code error.log.1}, {@code .2}…); the guard follows the files
+ * it saw through those renames, so the lines a program wrote while stopping
+ * are checked too. Only the very last stop of the run is not covered.
+ *
+ * <p>A file is recognised by its first bytes, not by
+ * {@link BasicFileAttributes#fileKey()}: that key is always {@code null} on
+ * Windows, where the guard then read the whole current file again (the lines
+ * of the classes before) and missed what was added to a renamed one. The
+ * first line of a log starts with its date and time to the millisecond, so
+ * two files of two runs do not begin alike.
  *
  * <h3>Expected lines</h3>
  * The program logs a lost connection at ERROR level on purpose, and several
@@ -74,9 +83,26 @@ public class ProgramErrorLogGuard implements BeforeAllCallback, AfterAllCallback
     private static final ExtensionContext.Namespace NAMESPACE =
             ExtensionContext.Namespace.create( ProgramErrorLogGuard.class );
 
-    /** Where the file ended, and which file it was, before the class started. */
-    record Mark(Object fileKey, long size)
+    /** How much of a file is kept to recognise it later. */
+    private static final int HEAD_BYTES = 256;
+
+    /** The {@code error.log*} files there were before the class started. */
+    record Mark(List< Seen > files)
     {
+        Mark
+        {
+            files = List.copyOf( files );
+        }
+    }
+
+    /** One file as it was then: its first bytes (at most {@link #HEAD_BYTES}) and its size. */
+    record Seen(byte[] head, long size)
+    {
+        /** Whether {@code file} is this file, perhaps renamed and grown since. */
+        boolean isTheSameAs( Path file ) throws IOException
+        {
+            return size > 0 && Files.size( file ) >= size && Arrays.equals( head, firstBytes( file, head.length ) );
+        }
     }
 
     @Override
@@ -86,12 +112,7 @@ public class ProgramErrorLogGuard implements BeforeAllCallback, AfterAllCallback
         {
             return;
         }
-        Path file = logDirectory().resolve( FILE_NAME );
-        if ( Files.isRegularFile( file ) )
-        {
-            BasicFileAttributes attributes = Files.readAttributes( file, BasicFileAttributes.class );
-            context.getStore( NAMESPACE ).put( Mark.class, new Mark( attributes.fileKey(), attributes.size() ) );
-        }
+        context.getStore( NAMESPACE ).put( Mark.class, markOf( logDirectory() ) );
     }
 
     @Override
@@ -125,40 +146,86 @@ public class ProgramErrorLogGuard implements BeforeAllCallback, AfterAllCallback
         return Path.of( configured == null || configured.isBlank() ? "logs" : configured );
     }
 
+    /** Notes the {@code error.log*} files of {@code directory}: how they begin and how long they are. */
+    static Mark markOf( Path directory ) throws IOException
+    {
+        List< Seen > seen = new ArrayList<>();
+        for ( Path file : logFiles( directory ) )
+        {
+            seen.add( new Seen( firstBytes( file, HEAD_BYTES ), Files.size( file ) ) );
+        }
+        return new Mark( seen );
+    }
+
     /**
-     * Everything written to the error log since {@code mark}: the rest of
-     * the file that was current then (it may have been renamed since), then
-     * the whole of a file started afterwards.
+     * Everything written to the error log since {@code mark}, oldest file
+     * first: the rest of each file seen then, whatever its name now, and the
+     * whole of each file that was not there (or was empty). Without a mark,
+     * the whole current file.
      */
     static String readAddedSince( Path directory, Mark mark ) throws IOException
     {
-        StringBuilder added   = new StringBuilder();
-        Path          current = directory.resolve( FILE_NAME );
-        boolean       currentIsTheMarkedFile = false;
-        if ( mark != null && Files.isDirectory( directory ) )
+        StringBuilder added = new StringBuilder();
+        if ( mark == null )
         {
-            try ( DirectoryStream< Path > candidates = Files.newDirectoryStream( directory, FILE_NAME + "*" ) )
+            Path current = directory.resolve( FILE_NAME );
+            return Files.isRegularFile( current ) ? readFrom( current, 0 ) : "";
+        }
+        for ( Path file : logFiles( directory ) )
+        {
+            long known = 0;
+            for ( Seen seen : mark.files() )
             {
-                for ( Path candidate : candidates )
+                if ( seen.size() > known && seen.isTheSameAs( file ) )
                 {
-                    if ( !Files.isRegularFile( candidate ) )
-                    {
-                        continue;
-                    }
-                    BasicFileAttributes attributes = Files.readAttributes( candidate, BasicFileAttributes.class );
-                    if ( mark.fileKey() != null && mark.fileKey().equals( attributes.fileKey() ) )
-                    {
-                        added.append( readFrom( candidate, mark.size() ) );
-                        currentIsTheMarkedFile = candidate.getFileName().toString().equals( FILE_NAME );
-                    }
+                    known = seen.size();
+                }
+            }
+            added.append( readFrom( file, known ) );
+        }
+        return added.toString();
+    }
+
+    /** {@code error.log} and its renamed predecessors, the oldest first ({@code error.log} last). */
+    private static List< Path > logFiles( Path directory ) throws IOException
+    {
+        List< Path > files = new ArrayList<>();
+        if ( !Files.isDirectory( directory ) )
+        {
+            return files;
+        }
+        try ( DirectoryStream< Path > candidates = Files.newDirectoryStream( directory, FILE_NAME + "*" ) )
+        {
+            for ( Path candidate : candidates )
+            {
+                if ( Files.isRegularFile( candidate ) && age( candidate ) >= 0 )
+                {
+                    files.add( candidate );
                 }
             }
         }
-        if ( !currentIsTheMarkedFile && Files.isRegularFile( current ) )
+        files.sort( Comparator.comparingInt( ProgramErrorLogGuard::age ).reversed() );
+        return files;
+    }
+
+    /** 0 for {@code error.log}, N for {@code error.log.N}, -1 for any other name. */
+    private static int age( Path file )
+    {
+        String name = file.getFileName().toString();
+        if ( name.equals( FILE_NAME ) )
         {
-            added.append( readFrom( current, 0 ) );
+            return 0;
         }
-        return added.toString();
+        String suffix = name.startsWith( FILE_NAME + "." ) ? name.substring( FILE_NAME.length() + 1 ) : "";
+        return suffix.matches( "[1-9]\\d{0,8}" ) ? Integer.parseInt( suffix ) : -1;
+    }
+
+    private static byte[] firstBytes( Path file, int count ) throws IOException
+    {
+        try ( InputStream in = Files.newInputStream( file ) )
+        {
+            return in.readNBytes( count );
+        }
     }
 
     private static String readFrom( Path file, long offset ) throws IOException

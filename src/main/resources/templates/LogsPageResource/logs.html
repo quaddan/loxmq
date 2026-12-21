@@ -185,6 +185,9 @@
             <a href="/"          data-i18n="nav.dashboard">Dashboard</a>
             <a href="/states"    data-i18n="nav.states">States live</a>
             <a href="/commands"  data-i18n="nav.commands">Commands</a>
+            {#if homeAssistantPageVisible}
+                <a href="/home-assistant" data-i18n="nav.homeAssistant">Home Assistant</a>
+            {/if}
             <a href="/schedules" data-i18n="nav.schedules">Schedules</a>
             <a href="/users"     data-i18n="nav.users">Users</a>
             <a href="/logs"      data-i18n="nav.logs" class="active">Logs</a>
@@ -234,7 +237,7 @@
                     <input type="text" id="filter" placeholder="substring or regex (case-insensitive)" data-i18n-attr="placeholder:logs.filter.placeholder">
                 </label>
                 <label>
-                    <input type="checkbox" id="auto-refresh"> <span data-i18n="logs.label.auto">auto (1s)</span>
+                    <input type="checkbox" id="auto-refresh" checked> <span data-i18n="logs.label.auto">auto (1s)</span>
                 </label>
                 <button id="refresh" type="button" style="margin-left: 0.5rem;" data-i18n="logs.btn.refresh">Refresh</button>
                 <span class="status" id="status"></span>
@@ -568,16 +571,17 @@
             if (currentFile) loadContent();
         }
 
-        function startAutoRefresh() {
+        function updateAutoRefresh() {
             stopAutoRefresh();
-            autoTimer = setInterval(tickIncremental, 1000);
+            if (autoCbx.checked) autoTimer = setInterval(tickIncremental, 1000);
         }
         function stopAutoRefresh() {
             if (autoTimer) { clearInterval(autoTimer); autoTimer = null; }
         }
 
         refreshBtn.addEventListener('click', refreshAll);
-        autoCbx.addEventListener('change', () => autoCbx.checked ? startAutoRefresh() : stopAutoRefresh());
+        autoCbx.addEventListener('change', updateAutoRefresh);
+        window.addEventListener('pageshow', updateAutoRefresh);
         toggleOldBtn.addEventListener('click', () => {
             showOld = !showOld;
             renderToggleLabel();

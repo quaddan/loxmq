@@ -64,6 +64,11 @@ public class MiniserverState
                        "either DNS now points elsewhere, or the cached identity belonged to a different unit.",
                        previous.serial(), identity.serial() );
         }
+        else if ( !previous.version().equals( identity.version() ) )
+        {
+            LOG.infof( "Miniserver firmware changed: %s → %s (serial %s)",
+                       previous.version(), identity.version(), identity.serial() );
+        }
         else
         {
             LOG.debugf( "Miniserver identity refreshed (same serial %s)", identity.serial() );

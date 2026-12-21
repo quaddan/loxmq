@@ -62,6 +62,8 @@ quarkus:
       reload-period: PT1H
 
 loxone:
+  discovery:
+    prefix: ${LOXMQ_DISCOVERY_PREFIX_PROD:${LOXMQ_DISCOVERY_PREFIX:homeassistant}}
   miniserver:
     # production identity. The app.id below is a placeholder — REPLACE it with
     # your own per-instance UUID (full explanation in application.yaml). NOTE

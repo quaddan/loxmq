@@ -45,6 +45,12 @@ public final class TemplateGlobals
     @TemplateGlobal
     public static final String cacheBust = Long.toHexString( System.currentTimeMillis() );
 
+    @TemplateGlobal
+    public static boolean homeAssistantPageVisible()
+    {
+        return Arc.container().instance( LoxoneConfig.class ).get().management().homeAssistantPageVisible();
+    }
+
     /**
      * {@code loxone.management.default-theme} as a lower-case {@code auto} /
      * {@code light} / {@code dark} string for {@code <html data-default-theme=…>}.

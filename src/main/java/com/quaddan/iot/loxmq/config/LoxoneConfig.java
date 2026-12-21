@@ -9,6 +9,7 @@ import com.quaddan.iot.loxmq.miniserver.admin.AdminCommandException;
 import io.smallrye.config.ConfigMapping;
 import io.smallrye.config.WithDefault;
 import jakarta.validation.Valid;
+import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotEmpty;
@@ -67,6 +68,22 @@ public interface LoxoneConfig
 
     @NotNull
     @Valid
+    Discovery discovery();
+
+    interface Discovery
+    {
+        /** Durable operator selections and ownership of Home Assistant MQTT declarations. */
+        @NotBlank
+        @WithDefault( "data" )
+        String dataDirectory();
+
+        @NotBlank
+        @WithDefault( "homeassistant" )
+        String prefix();
+    }
+
+    @NotNull
+    @Valid
     Miniserver miniserver();
 
     @NotNull
@@ -84,6 +101,10 @@ public interface LoxoneConfig
      */
     interface Management
     {
+        /** Serve the Home Assistant HTML page and include its tab in the navigation. */
+        @WithDefault( "true" )
+        boolean homeAssistantPageVisible();
+
         /**
          * FQDN to display in the startup log lines ("Management UI ⇨ …")
          * and in dashboard self-references. Decouples the bind address
@@ -1170,6 +1191,7 @@ public interface LoxoneConfig
             String root();
 
             @Min( 0 )
+            @Max( 2 )
             @WithDefault( "2" )
             int qos();
 
@@ -1218,6 +1240,7 @@ public interface LoxoneConfig
                 String topic();
 
                 @Min( 0 )
+                @Max( 2 )
                 int qos();
             }
 
@@ -1309,6 +1332,7 @@ public interface LoxoneConfig
         String topic();
 
         @Min( 0 )
+        @Max( 2 )
         int qos();
 
         @WithDefault( "false" )
@@ -1322,6 +1346,7 @@ public interface LoxoneConfig
         String topic();
 
         @Min( 0 )
+        @Max( 2 )
         int qos();
     }
 }

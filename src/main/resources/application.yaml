@@ -374,6 +374,10 @@ quarkus:
 #  loxone.* — binding-specific configuration
 # ============================================================================
 loxone:
+  discovery:
+    data-directory: ${LOXMQ_DATA_DIR:data}
+    prefix: ${LOXMQ_DISCOVERY_PREFIX:homeassistant}
+
   # ==========================================================================
   #  loxone.boot.* — master boot orchestration
   #
@@ -408,6 +412,9 @@ loxone:
   #  loxone.management.* — operator-facing UI surface (dashboard + REST + health)
   # ==========================================================================
   management:
+    # Serve the Home Assistant page and show its navigation tab.
+    home-assistant-page-visible: ${LOXONE_MANAGEMENT_HOME_ASSISTANT_PAGE_VISIBLE:true}
+
     # Default web-UI colour theme before any per-user toggle (localStorage):
     #   auto  → follow the browser/OS prefers-color-scheme (historical behaviour)
     #   light | dark → force that theme as the default.

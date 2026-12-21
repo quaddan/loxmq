@@ -6,6 +6,8 @@
 package com.quaddan.iot.loxmq.miniserver.state;
 
 import com.quaddan.iot.loxmq.config.LoxoneConfig;
+import com.quaddan.iot.loxmq.miniserver.bootstrap.BootstrapException;
+import com.quaddan.iot.loxmq.miniserver.bootstrap.BootstrapOrchestrator;
 import com.quaddan.iot.loxmq.miniserver.identity.HttpsStatus;
 import com.quaddan.iot.loxmq.miniserver.identity.MiniserverGeneration;
 import com.quaddan.iot.loxmq.miniserver.identity.MiniserverIdentity;
@@ -86,7 +88,25 @@ class FirmwareUpdateServiceTest
                 diagnostic.run();
             }
         };
+        // The Miniserver, asked again for its identity, answers what loxmq already holds…
+        service.bootstrap = Mockito.mock( BootstrapOrchestrator.class );
+        Mockito.when( service.bootstrap.refreshIdentity() )
+               .thenAnswer( asked -> service.miniserverState.identity().orElseThrow() );
         automatic( true );
+    }
+
+    /** …unless a test says that its firmware changed meanwhile. */
+    private void miniserverNowReports( String version )
+    {
+        Mockito.when( service.bootstrap.refreshIdentity() ).thenAnswer( asked ->
+        {
+            MiniserverIdentity held = service.miniserverState.identity().orElseThrow();
+            MiniserverIdentity now  = new MiniserverIdentity(
+                    held.serial(), MiniserverVersion.parse( version ), null, false, true, held.address(),
+                    held.httpsStatus(), held.generation() );
+            service.miniserverState.update( now );
+            return now;
+        } );
     }
 
     private void automatic( boolean on )
@@ -144,11 +164,39 @@ class FirmwareUpdateServiceTest
     }
 
     @Test
+    @DisplayName( "Miniserver updated while loxmq runs ⇒ the check reads the new version, not the one read at start" )
+    void runCheck_readsTheInstalledVersionAgain()
+    {
+        installed( "17.0.3.31", MiniserverGeneration.GEN2 );
+        assertThat( service.runCheck() ).hasValueSatisfying( status -> assertThat( status.upToDate() ).isFalse() );
+
+        miniserverNowReports( "17.3.11.23" );
+
+        assertThat( service.runCheck() ).hasValueSatisfying( status -> assertThat( status.upToDate() ).isTrue() );
+        // What the dashboard shows comes from there.
+        assertThat( service.miniserverState.identity().orElseThrow().version() )
+                .isEqualTo( new MiniserverVersion( 17, 3, 11, 23 ) );
+    }
+
+    @Test
+    @DisplayName( "the Miniserver cannot be asked again ⇒ the version held is compared, the check still answers" )
+    void runCheck_usesTheVersionHeldWhenTheMiniserverCannotBeAsked()
+    {
+        installed( "17.0.3.31", MiniserverGeneration.GEN2 );
+        Mockito.when( service.bootstrap.refreshIdentity() )
+               .thenThrow( new BootstrapException( "Step 1 (jdev/cfg/apiKey): HTTP call failed — connect timed out" ) );
+
+        assertThat( service.runCheck() ).hasValueSatisfying( status -> assertThat( status.upToDate() ).isFalse() );
+        assertThat( service.fetched ).isEqualTo( 1 );
+    }
+
+    @Test
     @DisplayName( "no Miniserver identity yet ⇒ nothing is asked" )
     void runCheck_withoutIdentityAsksNothing()
     {
         assertThat( service.runCheck() ).isEmpty();
         assertThat( service.fetched ).isZero();
+        Mockito.verifyNoInteractions( service.bootstrap );
     }
 
     @Test
